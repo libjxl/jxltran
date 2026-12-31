@@ -102,8 +102,13 @@ class UndoRecorder {
                                             const uint8_t* out_codestream,
                                             size_t out_size);
 
-  // Call right after a successful ApplyLfGlobalScale.
-  void NoteLfGlobalScaleAfterApply(const ParsedCodestream& cs);
+  // Call before --saturation / --set-qm-scale / --set-lf-chan-corr: records
+  // each frame's qm scales and LfChannelCorrelation (first call wins).
+  void NoteQuantRegionBefore(const ParsedCodestream& cs);
+  // Call after all edits of the LF-global quantizer region (global_scale,
+  // channel correlation) and qm scales: keeps the frames that changed and the
+  // tail padding the forward edits appended (undone with --lf-global-unpad).
+  void FinalizeQuantRegionUndo(const ParsedCodestream& cs);
   // Call immediately before ApplyLfGlobalScale when |file_out| is set.
   void CaptureLfGlobalScaleBeforeApply(const ParsedCodestream& cs,
                                        const std::vector<size_t>* only_frames,
@@ -252,7 +257,6 @@ class UndoRecorder {
     size_t frame_index = 0;
     uint32_t old_scale = 0;
     uint8_t lf_chunk0_tail_trim_bytes = 0;
-    uint8_t forward_pad_bits = 0;  // zero bits the forward edit appended
   };
   std::vector<LfGlobalScaleUndoEntry> lf_global_scale_undos_;
 
@@ -270,6 +274,16 @@ class UndoRecorder {
   };
   std::vector<PhotonBeforeSnap> photon_before_by_frame_;
   std::vector<PhotonNoiseUndoSpec> photon_undos_;
+
+  // QmScaleSpecOf / LfChanCorrSpecOf per input frame before the edits, and
+  // the frames that differ at write time.
+  bool quant_region_noted_ = false;
+  std::vector<std::pair<size_t, std::string>> qm_before_;
+  std::vector<std::pair<size_t, std::string>> chan_corr_before_;
+  std::vector<std::pair<size_t, std::string>> qm_undos_;
+  std::vector<std::pair<size_t, std::string>> chan_corr_undos_;
+  // (frame, zero bits appended to the LF-global chunk0 tail).
+  std::vector<std::pair<size_t, uint8_t>> quant_region_pads_;
 
   // Original LF dequant bundle spec (LfDcQuantSpecOf) per input frame.
   std::vector<std::pair<size_t, std::string>> lf_dc_quant_before_;

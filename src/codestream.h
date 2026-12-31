@@ -142,6 +142,23 @@ struct FramedUnit {
   // Zero bits removed from the LF-global chunk0 tail instead (undo of an edit
   // that appended |lf_global_quantizer_tail_pad_bits|).
   uint8_t lf_global_quantizer_tail_trim_bits = 0;
+  // Verbatim QuantizerParams bits as read, and the values they encode; the
+  // bundle is copied unchanged while (global_scale, quant_dc) still match.
+  std::vector<uint8_t> lf_global_quantizer_orig_bits;
+  uint32_t lf_global_quantizer_orig_global_scale = 0;
+  uint32_t lf_global_quantizer_orig_quant_dc = 0;
+  // Bits the quantizer-region splice replaces: the QuantizerParams bundle, or
+  // QuantizerParams + block context map + LfChannelCorrelation when the latter
+  // is edited (see RepackLfGlobalQuantRegion).
+  size_t lf_global_quantizer_splice_old_len_bits = 0;
+  // VarDCT: block context map (verbatim) and LfChannelCorrelation that follow
+  // QuantizerParams in LF-global section 0.
+  bool lf_global_chan_corr_parsed = false;
+  std::vector<uint8_t> lf_global_block_ctx_bits;
+  size_t lf_global_block_ctx_len_bits = 0;
+  size_t lf_global_chan_corr_old_len_bits = 0;
+  LfChanCorr lf_global_chan_corr_orig;
+  LfChanCorr lf_global_chan_corr;  // current value (edited in place)
   // Re-encoded spline entropy (LF-global bit range); see ApplySplinesFromFile.
   bool spline_edit = false;
   int64_t spline_edit_delta_bits = 0;

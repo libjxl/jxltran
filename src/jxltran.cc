@@ -911,6 +911,94 @@ static bool ParseSetLfDcQuantOpt(const char* s, SetLfDcQuantArg* out) {
   return true;
 }
 
+struct SaturationArg {
+  bool set = false;
+  float value = 1.f;
+};
+
+static bool ParseSaturationOpt(const char* s, SaturationArg* out) {
+  char* end = nullptr;
+  const double v = std::strtod(s, &end);
+  if (end == s || *end != '\0' || !std::isfinite(v) || v <= 0.0) {
+    fprintf(stderr,
+            "jxltran: --saturation expects a positive finite float (1 = "
+            "unchanged, 0.5 = half, 2 = double), got '%s'\n",
+            s);
+    return false;
+  }
+  out->set = true;
+  out->value = static_cast<float>(v);
+  return true;
+}
+
+// FRAME:SPEC[,FRAME:SPEC...] or SPEC (all frames); SPEC parsed by |parse|.
+template <typename Change, typename ParseFn>
+static bool ParseFrameSpecList(const char* s, const char* opt,
+                               const char* expect, ParseFn parse,
+                               std::vector<Change>* out) {
+  out->clear();
+  const std::string all(s);
+  size_t start = 0;
+  while (start <= all.size()) {
+    size_t end = all.find(',', start);
+    if (end == std::string::npos) end = all.size();
+    const std::string tok = all.substr(start, end - start);
+    Change ch;
+    std::string spec = tok;
+    const size_t colon = tok.find(':');
+    if (colon != std::string::npos) {
+      char* e = nullptr;
+      const unsigned long long fi = strtoull(tok.c_str(), &e, 10);
+      if (colon == 0 || e != tok.c_str() + colon) {
+        fprintf(stderr, "jxltran: %s: bad frame index in '%s'\n", opt,
+                tok.c_str());
+        return false;
+      }
+      ch.frame_index = static_cast<size_t>(fi);
+      spec = tok.substr(colon + 1);
+    }
+    if (!parse(spec.c_str(), &ch)) {
+      fprintf(stderr, "jxltran: %s expects %s, got '%s'\n", opt, expect,
+              spec.c_str());
+      return false;
+    }
+    out->push_back(std::move(ch));
+    start = end + 1;
+  }
+  return true;
+}
+
+struct SetQmScaleArg {
+  bool set = false;
+  std::vector<jxltran::QmScaleChange> changes;
+};
+
+static bool ParseSetQmScaleOpt(const char* s, SetQmScaleArg* out) {
+  out->set = ParseFrameSpecList(
+      s, "--set-qm-scale", "'X/B' with X, B in 0..7",
+      [](const char* spec, jxltran::QmScaleChange* ch) {
+        return jxltran::ParseQmScaleSpec(spec, &ch->x, &ch->b);
+      },
+      &out->changes);
+  return out->set;
+}
+
+struct SetLfChanCorrArg {
+  bool set = false;
+  std::vector<jxltran::LfChanCorrChange> changes;
+};
+
+static bool ParseSetLfChanCorrOpt(const char* s, SetLfChanCorrArg* out) {
+  out->set = ParseFrameSpecList(
+      s, "--set-lf-chan-corr",
+      "'default' or CF/BX/BB/XLF/BLF[/sN] (BX, BB: 4 hex digits F16)",
+      [](const char* spec, jxltran::LfChanCorrChange* ch) {
+        return jxltran::ParseLfChanCorrSpec(spec, &ch->cc);
+      },
+      &out->changes);
+  return out->set;
+}
+
 struct LfDcQuantMulArg {
   bool set = false;
   float mx = 1.f;
@@ -1072,7 +1160,7 @@ static bool ParseLfGlobalScaleUnpadArg(const char* s, LfGlobalScaleUnpadArg* out
         (e1 != tok.c_str() && *e1 == ':') ? strtoul(e1 + 1, &e2, 10) : 0;
     if (e2 == nullptr || e2 == e1 + 1 || *e2 != '\0' || n < 1 || n > 7) {
       fprintf(stderr,
-              "jxltran: --lf-global-scale-unpad expects FRAME:BITS[,...] with "
+              "jxltran: --lf-global-unpad expects FRAME:BITS[,...] with "
               "BITS 1..7, got '%s'\n",
               tok.c_str());
       return false;
@@ -2350,6 +2438,9 @@ struct Args {
   LfDcQuantMulArg lf_dc_quant_mul;
   SetLfDcQuantArg set_lf_dc_quant;
   LfGlobalScaleArg lf_global_scale;
+  SaturationArg saturation;
+  SetQmScaleArg set_qm_scale;
+  SetLfChanCorrArg set_lf_chan_corr;
   EpfItersArg epf_iters;
   LfSmoothingArg lf_smoothing;
   LoopFilterArg loop_filter;
@@ -2412,6 +2503,14 @@ struct Args {
   bool NeedsSetLfDcQuant() const { return set_lf_dc_quant.set; }
 
   bool NeedsLfGlobalScale() const { return lf_global_scale.set; }
+  bool NeedsSaturation() const { return saturation.set; }
+  bool NeedsSetQmScale() const { return set_qm_scale.set; }
+  bool NeedsSetLfChanCorr() const { return set_lf_chan_corr.set; }
+  // Any edit of the LF-global quantizer region or what travels with it.
+  bool NeedsLfQuantRegionEdit() const {
+    return NeedsLfGlobalScale() || NeedsSaturation() || NeedsSetQmScale() ||
+           NeedsSetLfChanCorr();
+  }
 
   bool NeedsEpfIters() const { return epf_iters.set; }
   bool NeedsLfSmoothing() const { return lf_smoothing.set; }
@@ -3008,12 +3107,40 @@ struct Args {
         "TOC-strip constraints as --lf-dc-quant-mul.",
         &lf_global_scale, ParseLfGlobalScaleOpt);
     cmdline->AddOptionValue(
-        '\0', "lf-global-scale-unpad", "FRAME:BITS[,...]",
-        "With --lf-global-scale: write the canonical quantizer bundle and drop "
-        "BITS (1..7) zero bits from the end of LF-global section 0 instead of "
-        "padding. Emitted by undo commands to remove padding that an earlier "
-        "--lf-global-scale appended.",
+        '\0', "lf-global-unpad", "FRAME:BITS[,...]",
+        "With --lf-global-scale or --set-lf-chan-corr: write the canonical "
+        "bundles and drop BITS (1..7) zero bits from the end of LF-global "
+        "section 0 instead of padding. Emitted by undo commands to remove "
+        "padding that an earlier edit appended.",
         &lf_global_scale_unpad, ParseLfGlobalScaleUnpadArg);
+    cmdline->AddOptionValue(
+        '\0', "lf-global-scale-unpad", "FRAME:BITS[,...]",
+        "Old name of --lf-global-unpad.", &lf_global_scale_unpad,
+        ParseLfGlobalScaleUnpadArg, 2);
+    cmdline->AddOptionValue(
+        '\0', "saturation", "S",
+        "Scale the colour saturation of VarDCT frames by S (header and "
+        "LF-global fields only; no coefficient changes, exact undo).\n"
+        "LF: m_x_lf and m_b_lf x S (as --lf-dc-quant-mul=S,1,S). XYB HF: "
+        "x_qm_scale / b_qm_scale step by k (factor 0.8^k, k = log(S)/log(0.8) "
+        "rounded towards zero, clamped to 0..7), with the chroma-from-luma "
+        "factors scaled along. The effective factors are printed. Modular "
+        "frames are skipped; recompressed JPEGs only get the LF part.",
+        &saturation, ParseSaturationOpt);
+    cmdline->AddOptionValue(
+        '\0', "set-qm-scale", "X/B|FRAME:X/B[,...]",
+        "Set x_qm_scale and b_qm_scale (0..7) in the frame header of XYB "
+        "VarDCT frames (HF X / B dequantization x 0.8^(value-2); defaults "
+        "3/2). Used by undo commands of --saturation.",
+        &set_qm_scale, ParseSetQmScaleOpt);
+    cmdline->AddOptionValue(
+        '\0', "set-lf-chan-corr", "SPEC|FRAME:SPEC[,...]",
+        "Set the VarDCT LfChannelCorrelation bundle (chroma from luma) "
+        "exactly. SPEC is 'default' or CF/BX/BB/XLF/BLF[/sN]: colour_factor, "
+        "base_correlation_x and _b as 4-hex-digit F16, x_factor_lf and "
+        "b_factor_lf, and an optional non-canonical U32 selector N. Used by "
+        "undo commands of --saturation.",
+        &set_lf_chan_corr, ParseSetLfChanCorrOpt);
     cmdline->AddOptionValue(
         '\0', "set-epf-iters", "N",
         "Set edge-preserving filter (EPF) iteration count (0–3) in the frame "
@@ -3178,7 +3305,8 @@ static bool InfoModeUsesNonDefaultOptions(const Args& a) {
          a.group_order != jxltran::TocGroupOrderCli::kKeep || a.photon_iso.set ||
          a.photon_weights != nullptr || a.lf_dc_quant_mul.set ||
          a.set_lf_dc_quant.set ||
-         a.lf_global_scale.set || a.set_splines_from != nullptr ||
+         a.lf_global_scale.set || a.saturation.set || a.set_qm_scale.set ||
+         a.set_lf_chan_corr.set || a.set_splines_from != nullptr ||
          a.clear_splines_frames.set ||
          a.lf_chunk0_tail_trim.set ||
          a.gab_blur != nullptr ||
@@ -3499,6 +3627,14 @@ static void PrintJxlInfoStdout(const jxltran::ParsedCodestream& parsed) {
         printf("lf_global_scale: %" PRIuS " %u\n", i,
                static_cast<unsigned>(fu.lf_global_quantizer_global_scale));
       }
+      if (vardct && parsed.image.metadata.xyb_encoded) {
+        printf("qm_scale: %" PRIuS " %s\n", i,
+               jxltran::QmScaleSpecOf(fh).c_str());
+      }
+      if (vardct && fu.lf_global_chan_corr_parsed) {
+        printf("lf_chan_corr: %" PRIuS " %s\n", i,
+               jxltran::LfChanCorrSpecOf(fu.lf_global_chan_corr).c_str());
+      }
       if (fu.lf_global_noise_lut_abs_valid) {
         if (fu.lf_global_noise_raw_valid) {
           std::array<float, jxltran::kNoiseLutPoints> lut;
@@ -3743,9 +3879,11 @@ static int RunJxltran(int argc, const char* argv[]) {
                             args.extract_jumbf != nullptr;
   const bool meta_set = args.set_exif != nullptr || args.set_xmp != nullptr ||
                          args.set_jumbf != nullptr;
-  if (args.lf_global_scale_unpad.set && !args.NeedsLfGlobalScale()) {
+  if (args.lf_global_scale_unpad.set && !args.NeedsLfGlobalScale() &&
+      !args.NeedsSetLfChanCorr()) {
     fprintf(stderr,
-            "jxltran: --lf-global-scale-unpad requires --lf-global-scale\n");
+            "jxltran: --lf-global-unpad requires --lf-global-scale or "
+            "--set-lf-chan-corr\n");
     return 1;
   }
   if (args.GabOptionCount() > 1) {
@@ -3758,7 +3896,7 @@ static int RunJxltran(int argc, const char* argv[]) {
       args.GabOptionCount() == 0 &&
       !args.NeedsPhotonNoiseAny() && !args.NeedsLfDcQuantMul() &&
       !args.NeedsSetLfDcQuant() &&
-      !args.NeedsLfGlobalScale() &&
+      !args.NeedsLfQuantRegionEdit() &&
       !args.NeedsSplinesSet() &&
       !args.NeedsClearSplinesFrames() && !args.NeedsLfGlobalChunk0TailTrim() &&
       args.group_order == jxltran::TocGroupOrderCli::kKeep &&
@@ -4247,7 +4385,7 @@ static int RunJxltran(int argc, const char* argv[]) {
       args.NeedsHeaderMod() || args.crop.set || args.GabOptionCount() > 0 ||
       args.NeedsPhotonNoiseAny() || args.NeedsLfDcQuantMul() ||
       args.NeedsSetLfDcQuant() ||
-      args.NeedsLfGlobalScale() || args.NeedsSplinesSet() ||
+      args.NeedsLfQuantRegionEdit() || args.NeedsSplinesSet() ||
       args.NeedsClearSplinesFrames() || args.NeedsLfGlobalChunk0TailTrim() ||
       args.NeedsEpfIters() || args.NeedsEpfAmpScale() ||
       args.NeedsEpfUniformity() || args.NeedsLfSmoothing() ||
@@ -4615,24 +4753,111 @@ static int RunJxltran(int argc, const char* argv[]) {
         }
         wrote_anything = true;
       }
-      if (args.file_out &&
-          (args.NeedsLfDcQuantMul() || args.NeedsSetLfDcQuant())) {
+      if (args.file_out && (args.NeedsSaturation() || args.NeedsSetQmScale() ||
+                            args.NeedsSetLfChanCorr() ||
+                            args.NeedsLfGlobalScale())) {
+        undo_rec.NoteQuantRegionBefore(parsed);
+      }
+      if (args.NeedsSaturation()) {
+        if (args.file_out) {
+          std::vector<size_t> lf_dc_frames;
+          for (size_t fi = 0; fi < parsed.frames.size(); ++fi) {
+            if (parsed.frames[fi].lf_global_dc_quant_parsed) {
+              lf_dc_frames.push_back(fi);
+            }
+          }
+          undo_rec.NoteLfDcQuantBefore(parsed, lf_dc_frames);
+        }
+        jxltran::SaturationReport rep;
+        if (!jxltran::ApplySaturation(&parsed, args.saturation.value, frame_sel,
+                                      &rep)) {
+          return false;
+        }
+        if (!g_running_undo_check) {
+          for (const std::string& line : rep.lines) {
+            fprintf(stderr, "jxltran: saturation: %s\n", line.c_str());
+          }
+          const auto list = [](const std::vector<size_t>& v) {
+            std::string out;
+            for (size_t i = 0; i < v.size(); ++i) {
+              out += (i ? "," : "") + std::to_string(v[i]);
+            }
+            return out;
+          };
+          if (!rep.modular_skipped.empty()) {
+            fprintf(stderr,
+                    "jxltran: warning: --saturation: Modular frame(s) %s not "
+                    "changed (in Modular, the B dequantization scales B itself, "
+                    "not B - Y)\n",
+                    list(rep.modular_skipped).c_str());
+          }
+          if (!rep.lf_frame_users.empty()) {
+            fprintf(stderr,
+                    "jxltran: warning: --saturation: frame(s) %s take their LF "
+                    "from an LF frame (progressive DC, Modular): only the HF "
+                    "chroma is scaled\n",
+                    list(rep.lf_frame_users).c_str());
+          }
+          if (!rep.ycbcr_frames.empty()) {
+            fprintf(stderr,
+                    "jxltran: warning: --saturation: not an XYB image "
+                    "(recompressed JPEG / YCbCr): only the LF chroma (Cb, Cr "
+                    "8x8 block averages) is scaled, not the detail\n");
+          }
+        }
+        if (!rep.lines.empty()) wrote_anything = true;
+      }
+      if (args.NeedsSetQmScale()) {
+        if (!jxltran::ApplySetQmScale(&parsed, args.set_qm_scale.changes,
+                                      frame_sel)) {
+          return false;
+        }
+        wrote_anything = true;
+      }
+      if (args.NeedsSetLfChanCorr()) {
+        if (!jxltran::ApplySetLfChanCorr(&parsed, args.set_lf_chan_corr.changes,
+                                         frame_sel)) {
+          return false;
+        }
+        wrote_anything = true;
+      }
+      if (args.file_out && (args.NeedsLfDcQuantMul() ||
+                            args.NeedsSetLfDcQuant() || args.NeedsSaturation())) {
         undo_rec.FinalizeLfDcQuantUndo(parsed);
+      }
+      // libjxl reconstructs the JPEG from jbrd + the coefficients, which these
+      // edits do not touch: the JPEG keeps its colours.
+      if ((args.NeedsLfDcQuantMul() || args.NeedsSaturation()) && keeps_jbrd &&
+          !g_running_undo_check &&
+          std::any_of(parsed.frames.begin(), parsed.frames.end(),
+                      [](const jxltran::FramedUnit& fu) {
+                        return fu.lf_global_dc_quant_edit;
+                      })) {
+        fprintf(stderr,
+                "jxltran: warning: the LF dequantization change only applies to "
+                "the decoded JXL: the JPEG reconstructed from this file (jbrd) "
+                "keeps its original colours; add --strip=jbrd to drop "
+                "reconstruction\n");
       }
       if (args.NeedsLfGlobalScale()) {
         if (args.file_out) {
           undo_rec.CaptureLfGlobalScaleBeforeApply(parsed, frame_sel,
                                                    args.lf_global_scale.value);
         }
-        if (!jxltran::ApplyLfGlobalScale(
-                &parsed, true, args.lf_global_scale.value, frame_sel,
-                args.lf_global_scale_unpad.set
-                    ? &args.lf_global_scale_unpad.pairs
-                    : nullptr)) {
+        if (!jxltran::ApplyLfGlobalScale(&parsed, true,
+                                         args.lf_global_scale.value,
+                                         frame_sel)) {
           return false;
         }
-        if (args.file_out) undo_rec.NoteLfGlobalScaleAfterApply(parsed);
         wrote_anything = true;
+      }
+      if (args.lf_global_scale_unpad.set &&
+          !jxltran::ApplyLfGlobalUnpad(&parsed,
+                                       args.lf_global_scale_unpad.pairs)) {
+        return false;
+      }
+      if (args.file_out && args.NeedsLfQuantRegionEdit()) {
+        undo_rec.FinalizeQuantRegionUndo(parsed);
       }
       if (args.group_order != jxltran::TocGroupOrderCli::kKeep) {
         if (args.file_out) {

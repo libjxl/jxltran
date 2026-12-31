@@ -246,12 +246,60 @@ bool ApplySetLfDcQuant(ParsedCodestream* cs,
 // (libjxl Quantizer::Decode) immediately after LF dequant in LF-global section 0.
 // Leaves `quant_dc` unchanged from the parsed codestream. Same spline / TOC-strip
 // constraints as |ApplyLfDcQuantMul| (non-empty TOC permutations are fine).
-// |unpad_bits| (frame -> 1..7): remove that many zero bits from the LF-global
-// chunk0 tail instead of padding (exact undo of an edit that padded).
-bool ApplyLfGlobalScale(
-    ParsedCodestream* cs, bool change, uint32_t global_scale,
-    const std::vector<size_t>* only_frames = nullptr,
-    const std::vector<std::pair<size_t, uint8_t>>* unpad_bits = nullptr);
+bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change,
+                        uint32_t global_scale,
+                        const std::vector<size_t>* only_frames = nullptr);
+
+// Re-splices the LF-global quantizer region (global_scale and/or
+// LfChannelCorrelation edits of this run) of each listed frame, removing that
+// many (1..7) zero bits from the LF-global chunk0 tail instead of padding:
+// exact undo of an edit that padded. Call after all such edits.
+bool ApplyLfGlobalUnpad(ParsedCodestream* cs,
+                        const std::vector<std::pair<size_t, uint8_t>>& pairs);
+
+// --set-qm-scale: x_qm_scale / b_qm_scale (frame header, XYB VarDCT only).
+// Spec "X/B" with digits 0..7.
+struct QmScaleChange {
+  size_t frame_index = static_cast<size_t>(-1);
+  uint32_t x = 3;
+  uint32_t b = 2;
+};
+std::string QmScaleSpecOf(const FrameHeader& fh);
+bool ParseQmScaleSpec(const char* s, uint32_t* x, uint32_t* b);
+bool ApplySetQmScale(ParsedCodestream* cs,
+                     const std::vector<QmScaleChange>& changes,
+                     const std::vector<size_t>* only_frames);
+
+// --set-lf-chan-corr: VarDCT LfChannelCorrelation bundle. Spec "default" or
+// "CF/BX/BB/XLF/BLF[/sN]": colour_factor, base_correlation_x/b as 4 hex digits
+// (F16), x/b_factor_lf (0..255), optional non-canonical U32 selector N.
+struct LfChanCorrChange {
+  size_t frame_index = static_cast<size_t>(-1);
+  LfChanCorr cc;
+};
+std::string LfChanCorrSpecOf(const LfChanCorr& cc);
+bool ParseLfChanCorrSpec(const char* s, LfChanCorr* out);
+bool ApplySetLfChanCorr(ParsedCodestream* cs,
+                        const std::vector<LfChanCorrChange>& changes,
+                        const std::vector<size_t>* only_frames);
+
+// --saturation=S: scales the chroma of VarDCT frames without touching any
+// coefficient. LF: m_x_lf, m_b_lf ×S (as --lf-dc-quant-mul=S,1,S). XYB HF:
+// x_qm_scale / b_qm_scale += round_towards_zero(log(S)/log(0.8)) (clamped to
+// 0..7), with the chroma-from-luma factors (colour_factor, base correlations,
+// x/b_factor_lf) scaled to match. Modular frames are skipped; non-XYB
+// (recompressed JPEG) frames only get the LF part; frames whose LF comes from
+// an LF frame (progressive DC) only get the HF part.
+struct SaturationReport {
+  std::vector<std::string> lines;  // "frame N: LF ×…, HF ×…"
+  std::vector<size_t> lf_frames;   // frames whose LF dequant was scaled
+  std::vector<size_t> modular_skipped;
+  std::vector<size_t> lf_frame_users;  // LF from an LF frame: HF only
+  std::vector<size_t> ycbcr_frames;
+};
+bool ApplySaturation(ParsedCodestream* cs, float s,
+                     const std::vector<size_t>* only_frames,
+                     SaturationReport* report);
 
 // Summary from the last successful per-frame decisions inside
 // |ApplySplinesFromFile| (optional).

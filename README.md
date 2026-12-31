@@ -149,7 +149,10 @@ Edits to **per-frame** codestream fields: blend parameters, animation tick durat
 | `--lf-dc-quant-mul` | `X,Y,B` | Multiply the three LF (DC) dequantization factors in LF-global. |
 | `--set-lf-dc-quant` | `SPEC` \| `FRAME:SPEC[,…]` | Set the LF dequantization bundle exactly: `default` (1-bit implicit form) or 12 hex digits (three F16 values). Undo commands of **`--lf-dc-quant-mul`** use this. |
 | `--lf-global-scale` | `N` | VarDCT: set the quantizer `global_scale` (`1`..`73728`; libjxl encodes at most 32768, recompressed JPEGs use 65536). |
-| `--lf-global-scale-unpad` | `FRAME:BITS[,…]` | With **`--lf-global-scale`**: remove the zero bits an earlier edit appended to LF-global instead of padding again (emitted by undo commands). |
+| `--lf-global-unpad` | `FRAME:BITS[,…]` | With **`--lf-global-scale`** or **`--set-lf-chan-corr`**: remove the zero bits an earlier edit appended to LF-global instead of padding again (emitted by undo commands; old name `--lf-global-scale-unpad`). |
+| `--saturation` | `S` | VarDCT: scale the colour saturation by `S` without touching coefficients. LF: `m_x_lf`, `m_b_lf` ×S. XYB HF: `x_qm_scale` / `b_qm_scale` in steps of ×0.8 (rounded towards less change, clamped to 0..7), with the chroma-from-luma factors scaled along. Prints the effective factors. Modular frames are skipped; recompressed JPEGs only get the LF part (the reconstructed JPEG keeps its colours); frames with an LF frame only get the HF part. |
+| `--set-qm-scale` | `X/B` \| `FRAME:X/B[,…]` | XYB VarDCT: set `x_qm_scale` / `b_qm_scale` (0..7, default `3/2`). Undo commands of **`--saturation`** use this. |
+| `--set-lf-chan-corr` | `SPEC` \| `FRAME:SPEC[,…]` | VarDCT: set the LfChannelCorrelation bundle exactly: `default` or `CF/BX/BB/XLF/BLF[/sN]` (colour_factor, F16 base correlations as 4 hex digits, x/b_factor_lf, optional U32 selector). Undo commands of **`--saturation`** use this. |
 | `--set-photon-noise-iso` | `ISO` | Rewrite synthetic photon-noise LUT from an ISO-like model (`0` clears). |
 | `--set-splines-from` | `FILE` | Replace or insert LF-global splines from text (`FILE`); see restrictions in **`--help`**. |
 

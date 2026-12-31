@@ -1284,6 +1284,12 @@ uint32_t DecodeHybridUint(BitReader& br, EntropyCoder& ec, size_t ctx) {
   return DecodeOne(br, *static_cast<CoderState*>(ec.internal), ctx);
 }
 
+bool ReadContextMap(BitReader& br, size_t num_dist, size_t* num_clusters) {
+  std::vector<uint8_t> cmap;
+  if (!DecodeContextMap(br, num_dist, false, &cmap, num_clusters)) return false;
+  return br.ok();
+}
+
 bool FinalizeEntropyCoder(EntropyCoder& ec) {
   auto* st = static_cast<CoderState*>(ec.internal);
   if (!st->use_prefix && st->ans_state != kANSFinalState) {

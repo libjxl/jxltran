@@ -78,6 +78,11 @@ uint32_t DecodeHybridUint(BitReader& br, EntropyCoder& ec, size_t ctx);
 // Verify ANS end state (for ANS streams only).  Call after all symbols.
 bool FinalizeEntropyCoder(EntropyCoder& ec);
 
+// Parses a standalone context map for |num_dist| contexts (libjxl
+// DecodeContextMap, as used by the VarDCT block context map) and advances |br|
+// past it. |num_clusters| receives the number of distinct clusters.
+bool ReadContextMap(BitReader& br, size_t num_dist, size_t* num_clusters);
+
 // Skip (parse and discard) a complete ICC profile entropy-coded stream,
 // including its leading U64 encoded-size field.  Returns false on parse error.
 // On success *icc_bytes contains the decoded ICC bytes (needed for COPY).

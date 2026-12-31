@@ -499,13 +499,46 @@ void UndoRecorder::FinalizeSplineLfGlobalChunk0TailTrim(
   }
 }
 
-void UndoRecorder::NoteLfGlobalScaleAfterApply(const ParsedCodestream& cs) {
-  for (LfGlobalScaleUndoEntry& e : lf_global_scale_undos_) {
-    if (e.frame_index < cs.frames.size()) {
-      e.forward_pad_bits =
-          cs.frames[e.frame_index].lf_global_quantizer_tail_pad_bits;
+void UndoRecorder::NoteQuantRegionBefore(const ParsedCodestream& cs) {
+  if (quant_region_noted_) return;
+  quant_region_noted_ = true;
+  for (size_t fi = 0; fi < cs.frames.size(); ++fi) {
+    const FramedUnit& fu = cs.frames[fi];
+    if (fu.frame.encoding != kFrameEncVarDCT) continue;
+    if (cs.image.metadata.xyb_encoded) {
+      qm_before_.emplace_back(fi, QmScaleSpecOf(fu.frame));
+    }
+    if (fu.lf_global_chan_corr_parsed) {
+      chan_corr_before_.emplace_back(fi,
+                                     LfChanCorrSpecOf(fu.lf_global_chan_corr));
     }
   }
+}
+
+void UndoRecorder::FinalizeQuantRegionUndo(const ParsedCodestream& cs) {
+  qm_undos_.clear();
+  chan_corr_undos_.clear();
+  quant_region_pads_.clear();
+  for (const auto& pr : qm_before_) {
+    if (pr.first >= cs.frames.size()) continue;
+    if (QmScaleSpecOf(cs.frames[pr.first].frame) != pr.second) {
+      qm_undos_.push_back(pr);
+    }
+  }
+  for (const auto& pr : chan_corr_before_) {
+    if (pr.first >= cs.frames.size()) continue;
+    if (LfChanCorrSpecOf(cs.frames[pr.first].lf_global_chan_corr) !=
+        pr.second) {
+      chan_corr_undos_.push_back(pr);
+    }
+  }
+  for (size_t fi = 0; fi < cs.frames.size(); ++fi) {
+    const FramedUnit& fu = cs.frames[fi];
+    if (fu.lf_global_quantizer_edit && fu.lf_global_quantizer_tail_pad_bits) {
+      quant_region_pads_.emplace_back(fi, fu.lf_global_quantizer_tail_pad_bits);
+    }
+  }
+  if (!qm_undos_.empty() || !chan_corr_undos_.empty()) has_any_step_ = true;
 }
 
 void UndoRecorder::CaptureLfGlobalScaleBeforeApply(
@@ -776,6 +809,7 @@ void UndoRecorder::FinalizePipelineCompatibility() {
   // as an edit that resizes the LF-global section.
   if (toc_undo_ && (!photon_undos_.empty() || !spline_add_undos_.empty() ||
                     !lf_global_scale_undos_.empty() ||
+                    !chan_corr_undos_.empty() ||
                     !lf_dc_quant_undos_.empty())) {
     SetCodestreamNotReversible(
         "--group_order combined with an LF-global edit (photon noise, splines, "
@@ -986,15 +1020,29 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
     snprintf(gbuf, sizeof(gbuf), " --lf-global-scale=%" PRIu32,
              lf_global_scale_undos_[ord[0]].old_scale);
     cmd += gbuf;
-    bool first_unpad = true;
-    for (size_t k : ord) {
-      const LfGlobalScaleUndoEntry& e = lf_global_scale_undos_[k];
-      if (e.forward_pad_bits == 0) continue;
-      cmd += first_unpad ? " --lf-global-scale-unpad=" : ",";
-      first_unpad = false;
+  }
+  const auto append_frame_specs =
+      [&](const char* opt,
+          const std::vector<std::pair<size_t, std::string>>& v) {
+        if (v.empty()) return;
+        cmd += opt;
+        for (size_t i = 0; i < v.size(); ++i) {
+          if (i != 0) cmd += ',';
+          char b[32];
+          snprintf(b, sizeof(b), "%" PRIuS ":", pre(v[i].first));
+          cmd += b;
+          cmd += v[i].second;
+        }
+      };
+  append_frame_specs(" --set-qm-scale=", qm_undos_);
+  append_frame_specs(" --set-lf-chan-corr=", chan_corr_undos_);
+  if (!quant_region_pads_.empty()) {
+    cmd += " --lf-global-unpad=";
+    for (size_t i = 0; i < quant_region_pads_.size(); ++i) {
+      if (i != 0) cmd += ',';
       char b[48];
-      snprintf(b, sizeof(b), "%" PRIuS ":%u", pre(e.frame_index),
-               static_cast<unsigned>(e.forward_pad_bits));
+      snprintf(b, sizeof(b), "%" PRIuS ":%u", pre(quant_region_pads_[i].first),
+               static_cast<unsigned>(quant_region_pads_[i].second));
       cmd += b;
     }
   }

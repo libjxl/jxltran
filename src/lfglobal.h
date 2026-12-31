@@ -54,6 +54,35 @@ struct LfGlobalSplines {
   std::vector<QuantizedSplineData> splines;
 };
 
+// VarDCT LfChannelCorrelation (libjxl ColorCorrelation::DecodeDC): 1-bit
+// all_default, or colour_factor U32 + base_correlation_x/b F16 + x/b_factor_lf
+// u(8). |colour_factor_selector| is the U32 selector read from the bitstream
+// (-1 = canonical first fit, for bundles built by jxltran).
+struct LfChanCorr {
+  bool all_default = true;
+  uint32_t colour_factor = 84;
+  uint16_t base_x_f16 = 0;       // 0.0
+  uint16_t base_b_f16 = 0x3c00;  // 1.0
+  uint8_t x_factor_lf = 128;
+  uint8_t b_factor_lf = 128;
+  int colour_factor_selector = -1;
+
+  bool operator==(const LfChanCorr& o) const {
+    if (all_default != o.all_default) return false;
+    if (all_default) return true;
+    return colour_factor == o.colour_factor && base_x_f16 == o.base_x_f16 &&
+           base_b_f16 == o.base_b_f16 && x_factor_lf == o.x_factor_lf &&
+           b_factor_lf == o.b_factor_lf &&
+           colour_factor_selector == o.colour_factor_selector;
+  }
+  bool operator!=(const LfChanCorr& o) const { return !(*this == o); }
+};
+
+// U32 distribution of LfChannelCorrelation.colour_factor.
+static constexpr U32Dist kColourFactorDists[4] = {
+    U32Dist::Imm(84), U32Dist::Imm(256), U32Dist::BitsOffset(8, 2),
+    U32Dist::BitsOffset(16, 258)};
+
 struct LfGlobalThroughNoise {
   // Bit offset within the LF-global section (|br| at entry = 0) where spline
   // entropy begins; equals |noise_lut_start_bit| when kSplines is false.
@@ -85,7 +114,20 @@ struct LfGlobalThroughNoise {
   size_t quantizer_end_bit = 0;
   uint32_t quantizer_global_scale = 0;
   uint32_t quantizer_quant_dc = 0;
+
+  // VarDCT only: block context map (parsed, not decoded further) and the
+  // LfChannelCorrelation bundle right after it.
+  bool chan_corr_parsed = false;
+  size_t block_ctx_start_bit = 0;
+  size_t chan_corr_start_bit = 0;
+  size_t chan_corr_end_bit = 0;
+  LfChanCorr chan_corr;
 };
+
+// Reads / writes an LfChannelCorrelation bundle. |cf_selector| < 0 writes the
+// canonical (first-fit) U32 selector for colour_factor.
+bool ReadLfChanCorr(BitReader& br, LfChanCorr* out);
+void WriteLfChanCorr(BitWriter& bw, const LfChanCorr& cc, int cf_selector);
 
 bool DecodeSplinesBundle(BitReader& br, size_t num_pixels,
                          LfGlobalSplines* out);

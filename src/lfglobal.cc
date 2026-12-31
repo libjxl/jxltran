@@ -6,6 +6,7 @@
 #include "lfglobal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -14,6 +15,7 @@
 #include "entropy.h"
 #include "frame_header.h"
 #include "photon_noise.h"
+#include "restoration_filter.h"
 
 namespace jxltran {
 
@@ -345,7 +347,93 @@ bool ReadNoiseLut80(BitReader& br, std::array<uint8_t, 10>* bytes) {
   return true;
 }
 
+// lib/jxl/ac_context.cc DecodeBlockCtxMap (bits consumed only).
+bool SkipBlockCtxMap(BitReader& br) {
+  if (br.ReadBits(1) != 0) return br.ok();
+  size_t num_dc_ctxs = 1;
+  for (int j = 0; j < 3; ++j) {
+    const uint32_t n = br.ReadBits(4);
+    num_dc_ctxs *= n + 1;
+    for (uint32_t i = 0; i < n; ++i) {
+      (void)ReadU32(br, U32Dist::Bits(4), U32Dist::BitsOffset(8, 16),
+                    U32Dist::BitsOffset(16, 272),
+                    U32Dist::BitsOffset(32, 65808));
+    }
+  }
+  const uint32_t nqf = br.ReadBits(4);
+  for (uint32_t i = 0; i < nqf; ++i) {
+    (void)ReadU32(br, U32Dist::Bits(2), U32Dist::BitsOffset(3, 4),
+                  U32Dist::BitsOffset(5, 12), U32Dist::BitsOffset(8, 44));
+  }
+  if (!br.ok()) return false;
+  if (num_dc_ctxs * (nqf + 1) > 64) return false;
+  constexpr size_t kNumOrders = 13;
+  size_t num_clusters = 0;
+  if (!ReadContextMap(br, 3 * kNumOrders * num_dc_ctxs * (nqf + 1),
+                      &num_clusters)) {
+    return false;
+  }
+  return num_clusters <= 16 && br.ok();
+}
+
 }  // namespace
+
+bool ReadLfChanCorr(BitReader& br, LfChanCorr* out) {
+  *out = LfChanCorr();
+  if (br.ReadBits(1) != 0) return br.ok();
+  out->all_default = false;
+  const uint32_t sel = br.PeekBits(2);
+  out->colour_factor =
+      ReadU32(br, kColourFactorDists[0], kColourFactorDists[1],
+              kColourFactorDists[2], kColourFactorDists[3]);
+  out->colour_factor_selector = static_cast<int>(sel);
+  // Canonical (first-fit, as libjxl writes) selectors are recorded as -1.
+  for (int k = 0; k < 4; ++k) {
+    const U32Dist& d = kColourFactorDists[k];
+    const bool fits =
+        d.kind == U32Dist::kImm ? out->colour_factor == d.p
+        : d.kind == U32Dist::kBits
+            ? (d.n >= 32 || out->colour_factor < (1u << d.n))
+            : (out->colour_factor >= d.p &&
+               (d.n >= 32 || out->colour_factor - d.p < (1u << d.n)));
+    if (fits) {
+      if (k == out->colour_factor_selector) out->colour_factor_selector = -1;
+      break;
+    }
+  }
+  out->base_x_f16 = static_cast<uint16_t>(br.ReadF16());
+  out->base_b_f16 = static_cast<uint16_t>(br.ReadF16());
+  out->x_factor_lf = static_cast<uint8_t>(br.ReadBits(8));
+  out->b_factor_lf = static_cast<uint8_t>(br.ReadBits(8));
+  if (!br.ok()) return false;
+  // libjxl rejects |base_correlation| > 4 and colour_factor 0 is unusable.
+  if (std::fabs(F16BitsToFloat(out->base_x_f16)) > 4.f ||
+      std::fabs(F16BitsToFloat(out->base_b_f16)) > 4.f ||
+      out->colour_factor == 0) {
+    return false;
+  }
+  return true;
+}
+
+void WriteLfChanCorr(BitWriter& bw, const LfChanCorr& cc, int cf_selector) {
+  bw.WriteBits(1, cc.all_default ? 1 : 0);
+  if (cc.all_default) return;
+  if (cf_selector < 0) {
+    WriteU32(bw, cc.colour_factor, kColourFactorDists[0], kColourFactorDists[1],
+             kColourFactorDists[2], kColourFactorDists[3]);
+  } else {
+    const U32Dist& d = kColourFactorDists[cf_selector];
+    bw.WriteBits(2, static_cast<uint64_t>(cf_selector));
+    if (d.kind == U32Dist::kBits) bw.WriteBits(static_cast<int>(d.n), cc.colour_factor);
+    if (d.kind == U32Dist::kBitsOffset) {
+      bw.WriteBits(static_cast<int>(d.n), cc.colour_factor - d.p);
+    }
+  }
+  bw.WriteF16(cc.base_x_f16);
+  bw.WriteF16(cc.base_b_f16);
+  bw.WriteBits(8, cc.x_factor_lf);
+  bw.WriteBits(8, cc.b_factor_lf);
+}
 
 bool LfGlobalPaddedPatchCanvas(const FrameHeader& fh, const ImageMetadata& meta,
                                uint32_t canvas_w, uint32_t canvas_h,
@@ -463,6 +551,18 @@ bool ReadLfGlobalThroughNoise(
     if (!br.ok()) return false;
     out->quantizer_end_bit = br.pos();
     out->quantizer_parsed = true;
+    // Block context map, then LfChannelCorrelation. A layout this parser does
+    // not understand only leaves |chan_corr_parsed| false.
+    out->chan_corr_parsed = false;
+    out->block_ctx_start_bit = br.pos();
+    if (SkipBlockCtxMap(br)) {
+      out->chan_corr_start_bit = br.pos();
+      if (ReadLfChanCorr(br, &out->chan_corr)) {
+        out->chan_corr_end_bit = br.pos();
+        out->chan_corr_parsed = true;
+      }
+    }
+    return true;
   }
 
   return br.ok();

@@ -322,7 +322,7 @@ static bool BuildLfChunk0PhotonDcBody(const FramedUnit& fu, const uint8_t* orig,
     const size_t q_rel = dc_st + dc_len_bits;
     std::vector<uint8_t> patched3;
     if (!SpliceLfDcQuantRegion(
-            c0, q_rel, fu.lf_global_quantizer_rel_region_old_len_bits,
+            c0, q_rel, fu.lf_global_quantizer_splice_old_len_bits,
             fu.lf_global_quantizer_new_region_bits,
             fu.lf_global_quantizer_new_region_len_bits,
             fu.lf_global_quantizer_tail_pad_bits, &patched3,
@@ -824,6 +824,32 @@ bool ReadCodestream(const uint8_t* data, size_t size, ParsedCodestream* out) {
                   fu.lf_global_quantizer_global_scale =
                       parsed.quantizer_global_scale;
                   fu.lf_global_quantizer_quant_dc = parsed.quantizer_quant_dc;
+                  fu.lf_global_quantizer_orig_global_scale =
+                      parsed.quantizer_global_scale;
+                  fu.lf_global_quantizer_orig_quant_dc =
+                      parsed.quantizer_quant_dc;
+                  fu.lf_global_quantizer_splice_old_len_bits =
+                      fu.lf_global_quantizer_rel_region_old_len_bits;
+                  {
+                    BitWriter qbw;
+                    qbw.AppendBitsRange(
+                        lf0, parsed.quantizer_start_bit,
+                        fu.lf_global_quantizer_rel_region_old_len_bits);
+                    fu.lf_global_quantizer_orig_bits = qbw.TakeBytes();
+                  }
+                  if (parsed.chan_corr_parsed) {
+                    fu.lf_global_chan_corr_parsed = true;
+                    fu.lf_global_block_ctx_len_bits =
+                        parsed.chan_corr_start_bit - parsed.block_ctx_start_bit;
+                    BitWriter mbw;
+                    mbw.AppendBitsRange(lf0, parsed.block_ctx_start_bit,
+                                        fu.lf_global_block_ctx_len_bits);
+                    fu.lf_global_block_ctx_bits = mbw.TakeBytes();
+                    fu.lf_global_chan_corr_old_len_bits =
+                        parsed.chan_corr_end_bit - parsed.chan_corr_start_bit;
+                    fu.lf_global_chan_corr_orig = parsed.chan_corr;
+                    fu.lf_global_chan_corr = parsed.chan_corr;
+                  }
                 }
               }
             }

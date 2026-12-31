@@ -6,6 +6,7 @@
 #include "operations.h"
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -1636,6 +1637,18 @@ static bool SpliceLfDcQuantBundle(FramedUnit& fu, size_t fi,
   }
 
   size_t p0 = 0;
+  if (fu.lf_global_dc_quant_edit && PhysicalStreamIndexForLogical0(fu, &p0) &&
+      p0 < fu.toc_decoded_sizes.size()) {
+    // A second edit of the same frame in this run (e.g. --lf-dc-quant-mul
+    // and --saturation): sizes are relative to the original bundle.
+    const int64_t prev = fu.lf_global_dc_quant_delta_bytes;
+    fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(
+        static_cast<int64_t>(fu.toc_decoded_sizes[p0]) - prev);
+    fu.body_bit_length = static_cast<size_t>(
+        static_cast<int64_t>(fu.body_bit_length) - prev * 8);
+    fu.lf_global_dc_quant_edit = false;
+    fu.lf_global_dc_quant_delta_bytes = 0;
+  }
   if (!PhysicalStreamIndexForLogical0(fu, &p0)) {
     fprintf(stderr,
             "jxltran: %s: invalid TOC (frame %" PRIuS ")\n",
@@ -1698,12 +1711,6 @@ bool ApplyLfDcQuantMul(ParsedCodestream* cs, bool change, const float mul[3],
   for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
     if (!want_frame(fi)) continue;
     FramedUnit& fu = cs->frames[fi];
-    fu.lf_global_dc_quant_edit = false;
-    fu.lf_global_dc_quant_delta_bytes = 0;
-    fu.lf_global_dc_quant_toc_reencode = false;
-    fu.lf_global_dc_quant_new_region_bits.clear();
-    fu.lf_global_dc_quant_new_region_len_bits = 0;
-
     const FrameHeader& fh = fu.frame;
     const uint32_t ft = fh.frame_type;
     if (ft == kFrameTypeLF || ft == kFrameTypeReferenceOnly) continue;
@@ -2085,11 +2092,264 @@ static bool PhysicalStreamIndexForLogical0Ops(const FramedUnit& fu,
   return false;
 }
 
-bool ApplyLfGlobalScale(
-    ParsedCodestream* cs, bool change, uint32_t global_scale,
-    const std::vector<size_t>* only_frames,
-    const std::vector<std::pair<size_t, uint8_t>>* unpad_bits) {
+// ---------------------------------------------------------------------------
+// LF-global quantizer region: QuantizerParams, then (VarDCT) the block context
+// map and LfChannelCorrelation. Edits to global_scale and to the channel
+// correlation share one splice so their bit-length changes are padded (or
+// unpadded) once.
+
+static const U32Dist kGsDists[4] = {
+    U32Dist::BitsOffset(11, 1), U32Dist::BitsOffset(11, 2049),
+    U32Dist::BitsOffset(12, 4097), U32Dist::BitsOffset(16, 8193)};
+static const U32Dist kQdcDists[4] = {
+    U32Dist::Imm(16), U32Dist::BitsOffset(5, 1), U32Dist::BitsOffset(8, 1),
+    U32Dist::BitsOffset(16, 1)};
+
+static int U32CanonicalSelector(uint32_t value, const U32Dist ds[4]) {
+  for (int sel = 0; sel < 4; ++sel) {
+    if (U32SelectorFits(value, ds[sel])) return sel;
+  }
+  return -1;
+}
+
+struct RegionBits {
+  std::vector<uint8_t> bytes;
+  size_t len = 0;
+};
+
+// Candidate encodings of the QuantizerParams bundle, canonical first. While
+// the values are unchanged only the verbatim original bits are offered: an
+// undo that does not mention them must find them as they were.
+static void QuantizerEncodings(const FramedUnit& fu,
+                               std::vector<RegionBits>* out) {
+  out->clear();
+  const uint32_t gs = fu.lf_global_quantizer_global_scale;
+  const uint32_t qdc = fu.lf_global_quantizer_quant_dc;
+  if (gs == fu.lf_global_quantizer_orig_global_scale &&
+      qdc == fu.lf_global_quantizer_orig_quant_dc) {
+    out->push_back({fu.lf_global_quantizer_orig_bits,
+                    fu.lf_global_quantizer_rel_region_old_len_bits});
+    return;
+  }
+  const int cg = U32CanonicalSelector(gs, kGsDists);
+  const int cq = U32CanonicalSelector(qdc, kQdcDists);
+  const auto add = [&](int sg, int sq) {
+    BitWriter bw;
+    U32WriteAtSelector(bw, gs, kGsDists, sg);
+    U32WriteAtSelector(bw, qdc, kQdcDists, sq);
+    RegionBits rb;
+    rb.len = bw.bit_pos();
+    rb.bytes = bw.TakeBytes();
+    out->push_back(std::move(rb));
+  };
+  add(cg, cq);
+  for (int sg = 0; sg < 4; ++sg) {
+    if (!U32SelectorFits(gs, kGsDists[sg])) continue;
+    for (int sq = 0; sq < 4; ++sq) {
+      if (!U32SelectorFits(qdc, kQdcDists[sq])) continue;
+      if (sg == cg && sq == cq) continue;
+      add(sg, sq);
+    }
+  }
+}
+
+static void ChanCorrEncodings(const LfChanCorr& cc,
+                              std::vector<RegionBits>* out) {
+  out->clear();
+  const auto add = [&](int sel) {
+    BitWriter bw;
+    WriteLfChanCorr(bw, cc, sel);
+    RegionBits rb;
+    rb.len = bw.bit_pos();
+    rb.bytes = bw.TakeBytes();
+    out->push_back(std::move(rb));
+  };
+  if (cc.all_default || cc.colour_factor_selector >= 0) {
+    add(cc.colour_factor_selector);
+    return;
+  }
+  const int canon = U32CanonicalSelector(cc.colour_factor, kColourFactorDists);
+  add(canon);
+  for (int sel = 0; sel < 4; ++sel) {
+    if (sel != canon && U32SelectorFits(cc.colour_factor, kColourFactorDists[sel])) {
+      add(sel);
+    }
+  }
+}
+
+// Rebuilds the quantizer-region splice of |fu| from its current global_scale /
+// quant_dc and LfChannelCorrelation (reverting an earlier repack of the frame
+// first). Canonical encodings are used when the size change is whole bytes;
+// otherwise another U32 selector of an edited field, else zero bits appended
+// to the LF-global chunk0 tail. |unpad| > 0 instead removes that many zero
+// tail bits (exact undo of an edit that padded).
+static bool RepackLfGlobalQuantRegion(FramedUnit& fu, size_t fi, size_t unpad,
+                                      const char* opt) {
+  size_t p0 = 0;
+  if (!PhysicalStreamIndexForLogical0Ops(fu, &p0) ||
+      p0 >= fu.toc_decoded_sizes.size()) {
+    fprintf(stderr, "jxltran: %s: invalid TOC (frame %" PRIuS ")\n", opt, fi);
+    return false;
+  }
+  if (fu.lf_global_quantizer_edit) {
+    const int64_t prev = fu.lf_global_quantizer_delta_bytes;
+    fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(
+        static_cast<int64_t>(fu.toc_decoded_sizes[p0]) - prev);
+    fu.body_bit_length = static_cast<size_t>(
+        static_cast<int64_t>(fu.body_bit_length) - prev * 8);
+  }
+  fu.lf_global_quantizer_edit = false;
+  fu.lf_global_quantizer_delta_bytes = 0;
+  fu.lf_global_quantizer_toc_reencode = false;
+  fu.lf_global_quantizer_new_region_bits.clear();
+  fu.lf_global_quantizer_new_region_len_bits = 0;
+  fu.lf_global_quantizer_tail_pad_bits = 0;
+  fu.lf_global_quantizer_tail_trim_bits = 0;
+  fu.lf_global_quantizer_splice_old_len_bits =
+      fu.lf_global_quantizer_rel_region_old_len_bits;
+
+  const bool q_changed =
+      fu.lf_global_quantizer_global_scale !=
+          fu.lf_global_quantizer_orig_global_scale ||
+      fu.lf_global_quantizer_quant_dc != fu.lf_global_quantizer_orig_quant_dc;
+  const bool cc_changed =
+      fu.lf_global_chan_corr_parsed &&
+      fu.lf_global_chan_corr != fu.lf_global_chan_corr_orig;
+  if (!q_changed && !cc_changed) {
+    if (unpad != 0) {
+      fprintf(stderr,
+              "jxltran: %s: frame %" PRIuS
+              " has no LF-global quantizer edit to realign\n",
+              opt, fi);
+      return false;
+    }
+    return true;
+  }
+  if (fu.lf_global_quantizer_rel_region_old_len_bits == 0) {
+    fprintf(stderr,
+            "jxltran: %s: zero-length quantizer bundle in frame %" PRIuS "\n",
+            opt, fi);
+    return false;
+  }
+
+  size_t old_len = fu.lf_global_quantizer_rel_region_old_len_bits;
+  if (cc_changed) {
+    old_len += fu.lf_global_block_ctx_len_bits +
+               fu.lf_global_chan_corr_old_len_bits;
+  }
+  std::vector<RegionBits> qe;
+  std::vector<RegionBits> ce;
+  QuantizerEncodings(fu, &qe);
+  if (cc_changed) {
+    ChanCorrEncodings(fu.lf_global_chan_corr, &ce);
+  } else {
+    ce.push_back(RegionBits());
+  }
+  const size_t mid_len = cc_changed ? fu.lf_global_block_ctx_len_bits : 0;
+  const auto misalign = [&](size_t qi, size_t ci) -> int64_t {
+    return static_cast<int64_t>(qe[qi].len + mid_len + ce[ci].len) -
+           static_cast<int64_t>(old_len) - static_cast<int64_t>(unpad);
+  };
+  size_t bq = 0;
+  size_t bc = 0;
+  size_t pad = 0;
+  if (misalign(0, 0) % 8 != 0) {
+    if (unpad != 0) {
+      fprintf(stderr,
+              "jxltran: %s: %u bits do not realign the LF-global quantizer "
+              "region (frame %" PRIuS ")\n",
+              opt, static_cast<unsigned>(unpad), fi);
+      return false;
+    }
+    bool found = false;
+    int64_t best_ad = 0;
+    size_t best_bits = 0;
+    for (size_t qi = 0; qi < qe.size(); ++qi) {
+      for (size_t ci = 0; ci < ce.size(); ++ci) {
+        const int64_t d = misalign(qi, ci);
+        if (d % 8 != 0) continue;
+        const int64_t ad = d < 0 ? -d : d;
+        const size_t bits = qe[qi].len + ce[ci].len;
+        if (!found || ad < best_ad || (ad == best_ad && bits < best_bits)) {
+          found = true;
+          best_ad = ad;
+          best_bits = bits;
+          bq = qi;
+          bc = ci;
+        }
+      }
+    }
+    if (!found) {
+      int64_t r = misalign(0, 0) % 8;
+      if (r < 0) r += 8;
+      pad = static_cast<size_t>((8 - r) % 8);
+    }
+  }
+
+  BitWriter bw;
+  bw.AppendBitsRange(qe[bq].bytes.data(), 0, qe[bq].len);
+  if (cc_changed) {
+    bw.AppendBitsRange(fu.lf_global_block_ctx_bits.data(), 0, mid_len);
+    bw.AppendBitsRange(ce[bc].bytes.data(), 0, ce[bc].len);
+  }
+  const size_t nbits = bw.bit_pos();
+  const int64_t bit_delta = static_cast<int64_t>(nbits) -
+                            static_cast<int64_t>(old_len) +
+                            static_cast<int64_t>(pad) -
+                            static_cast<int64_t>(unpad);
+  const int64_t delta_bytes = bit_delta / 8;
+  if (bit_delta != delta_bytes * 8) {
+    fprintf(stderr, "jxltran: %s: internal bit delta error (frame %" PRIuS ")\n",
+            opt, fi);
+    return false;
+  }
+  const int64_t new_sz =
+      static_cast<int64_t>(fu.toc_decoded_sizes[p0]) + delta_bytes;
+  const int64_t new_body = static_cast<int64_t>(fu.body_bit_length) + bit_delta;
+  if (new_sz < 0 || new_sz > static_cast<int64_t>(UINT32_MAX) || new_body < 0) {
+    fprintf(stderr,
+            "jxltran: %s: TOC section 0 size overflow (frame %" PRIuS ")\n",
+            opt, fi);
+    return false;
+  }
+  fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(new_sz);
+  fu.body_bit_length = static_cast<size_t>(new_body);
+  fu.lf_global_quantizer_edit = true;
+  fu.lf_global_quantizer_delta_bytes = static_cast<int32_t>(delta_bytes);
+  fu.lf_global_quantizer_toc_reencode = (delta_bytes != 0);
+  fu.lf_global_quantizer_new_region_bits = bw.TakeBytes();
+  fu.lf_global_quantizer_new_region_len_bits = nbits;
+  fu.lf_global_quantizer_tail_pad_bits = static_cast<uint8_t>(pad);
+  fu.lf_global_quantizer_tail_trim_bits = static_cast<uint8_t>(unpad);
+  fu.lf_global_quantizer_splice_old_len_bits = old_len;
+  return true;
+}
+
+// Common refusals for edits of the LF-global quantizer region.
+static bool QuantRegionEditable(const FramedUnit& fu, size_t fi,
+                                const char* opt) {
+  if (fu.spline_edit) {
+    fprintf(stderr,
+            "jxltran: %s: cannot combine with spline edits on frame %" PRIuS
+            "\n",
+            opt, fi);
+    return false;
+  }
+  if (fu.toc_strip_perm_reorder || !fu.toc_body_stream_shuffle.empty()) {
+    fprintf(stderr,
+            "jxltran: %s: cannot combine with TOC strip / center-first shuffle "
+            "on frame %" PRIuS "\n",
+            opt, fi);
+    return false;
+  }
+  return true;
+}
+
+bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change,
+                        uint32_t global_scale,
+                        const std::vector<size_t>* only_frames) {
   if (!change) return true;
+  static const char kOpt[] = "--lf-global-scale";
 
   const auto want_frame = [&](size_t idx) -> bool {
     if (only_frames == nullptr || only_frames->empty()) return true;
@@ -2099,20 +2359,6 @@ bool ApplyLfGlobalScale(
   for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
     if (!want_frame(fi)) continue;
     FramedUnit& fu = cs->frames[fi];
-    fu.lf_global_quantizer_edit = false;
-    fu.lf_global_quantizer_delta_bytes = 0;
-    fu.lf_global_quantizer_toc_reencode = false;
-    fu.lf_global_quantizer_new_region_bits.clear();
-    fu.lf_global_quantizer_new_region_len_bits = 0;
-    fu.lf_global_quantizer_tail_pad_bits = 0;
-    fu.lf_global_quantizer_tail_trim_bits = 0;
-    size_t unpad = 0;
-    if (unpad_bits != nullptr) {
-      for (const auto& pr : *unpad_bits) {
-        if (pr.first == fi) unpad = pr.second;
-      }
-    }
-
     const FrameHeader& fh = fu.frame;
     const uint32_t ft = fh.frame_type;
     if (ft == kFrameTypeLF || ft == kFrameTypeReferenceOnly) continue;
@@ -2127,20 +2373,7 @@ bool ApplyLfGlobalScale(
               fi);
       return false;
     }
-    if (fu.spline_edit) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: cannot combine with spline edits on "
-              "frame %" PRIuS "\n",
-              fi);
-      return false;
-    }
-    if (fu.toc_strip_perm_reorder || !fu.toc_body_stream_shuffle.empty()) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: cannot combine with TOC strip / "
-              "center-first shuffle on frame %" PRIuS "\n",
-              fi);
-      return false;
-    }
+    if (!QuantRegionEditable(fu, fi, kOpt)) return false;
     if (global_scale == fu.lf_global_quantizer_global_scale) {
       continue;
     }
@@ -2151,108 +2384,369 @@ bool ApplyLfGlobalScale(
               static_cast<unsigned>(global_scale), fi);
       return false;
     }
-
-    const size_t old_len = fu.lf_global_quantizer_rel_region_old_len_bits;
-    if (old_len == 0) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: zero-length quantizer bundle in frame "
-              "%" PRIuS "\n",
-              fi);
-      return false;
-    }
-
-    std::vector<uint8_t> packed;
-    size_t nbits = 0;
-    size_t tail_pad = 0;
-    if (unpad != 0) {
-      // Canonical encoding; the size change is absorbed by dropping |unpad|
-      // zero bits that an earlier edit appended to the chunk0 tail.
-      BitWriter bw;
-      WriteU32(bw, global_scale, U32Dist::BitsOffset(11, 1),
-               U32Dist::BitsOffset(11, 2049), U32Dist::BitsOffset(12, 4097),
-               U32Dist::BitsOffset(16, 8193));
-      WriteU32(bw, fu.lf_global_quantizer_quant_dc, U32Dist::Imm(16),
-               U32Dist::BitsOffset(5, 1), U32Dist::BitsOffset(8, 1),
-               U32Dist::BitsOffset(16, 1));
-      nbits = bw.bit_pos();
-      packed = bw.TakeBytes();
-      if ((static_cast<int64_t>(nbits) - static_cast<int64_t>(old_len) -
-           static_cast<int64_t>(unpad)) % 8 != 0) {
-        fprintf(stderr,
-                "jxltran: --lf-global-scale-unpad: %u bits do not realign the "
-                "quantizer bundle (frame %" PRIuS ")\n",
-                static_cast<unsigned>(unpad), fi);
-        return false;
-      }
-      fu.lf_global_quantizer_tail_trim_bits = static_cast<uint8_t>(unpad);
-    } else {
-      PackQuantizerParamsBundle(global_scale, fu.lf_global_quantizer_quant_dc,
-                                old_len, &packed, &nbits, &tail_pad);
-    }
-    if (tail_pad > 7u) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: internal tail padding error (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    fu.lf_global_quantizer_tail_pad_bits = static_cast<uint8_t>(tail_pad);
-
-    const int64_t bit_delta = static_cast<int64_t>(nbits) -
-                              static_cast<int64_t>(old_len) +
-                              static_cast<int64_t>(tail_pad) -
-                              static_cast<int64_t>(unpad);
-    const int64_t delta_bytes = bit_delta / 8;
-    if (bit_delta != delta_bytes * 8) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: internal bit delta error (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-
-    size_t p0 = 0;
-    if (!PhysicalStreamIndexForLogical0Ops(fu, &p0)) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: invalid TOC (frame %" PRIuS ")\n", fi);
-      return false;
-    }
-    if (p0 >= fu.toc_decoded_sizes.size()) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: TOC index out of range (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    const int64_t new_sz =
-        static_cast<int64_t>(fu.toc_decoded_sizes[p0]) + delta_bytes;
-    if (new_sz < 0 || new_sz > static_cast<int64_t>(UINT32_MAX)) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: TOC section 0 size overflow (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(new_sz);
-    const int64_t new_body =
-        static_cast<int64_t>(fu.body_bit_length) + bit_delta;
-    if (new_body < 0) {
-      fprintf(stderr,
-              "jxltran: --lf-global-scale: body length underflow (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    fu.body_bit_length = static_cast<size_t>(new_body);
-
-    fu.lf_global_quantizer_edit = true;
-    fu.lf_global_quantizer_delta_bytes = static_cast<int32_t>(delta_bytes);
-    fu.lf_global_quantizer_toc_reencode = (delta_bytes != 0);
-    fu.lf_global_quantizer_new_region_bits = std::move(packed);
-    fu.lf_global_quantizer_new_region_len_bits = nbits;
     fu.lf_global_quantizer_global_scale = global_scale;
+    if (!RepackLfGlobalQuantRegion(fu, fi, 0, kOpt)) return false;
   }
 
+  return true;
+}
+
+bool ApplyLfGlobalUnpad(ParsedCodestream* cs,
+                        const std::vector<std::pair<size_t, uint8_t>>& pairs) {
+  static const char kOpt[] = "--lf-global-unpad";
+  for (const auto& pr : pairs) {
+    if (pr.first >= cs->frames.size()) {
+      fprintf(stderr, "jxltran: %s: frame %" PRIuS " out of range\n", kOpt,
+              pr.first);
+      return false;
+    }
+    FramedUnit& fu = cs->frames[pr.first];
+    if (!fu.lf_global_quantizer_edit) {
+      fprintf(stderr,
+              "jxltran: %s: frame %" PRIuS
+              " has no LF-global quantizer edit to realign\n",
+              kOpt, pr.first);
+      return false;
+    }
+    if (!RepackLfGlobalQuantRegion(fu, pr.first, pr.second, kOpt)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Applies per-frame |changes| (frame_index npos = every eligible frame in
+// |only_frames| not named explicitly). |eligible| returns 1 (apply), 0 (skip
+// silently; only for implicit frames) or -1 (error, message printed).
+template <typename Change>
+static bool ApplyPerFrameChanges(
+    ParsedCodestream* cs, const std::vector<Change>& changes,
+    const std::vector<size_t>* only_frames, const char* opt,
+    const std::function<int(size_t, bool)>& eligible,
+    const std::function<bool(size_t, const Change&)>& apply) {
+  std::vector<bool> done(cs->frames.size(), false);
+  for (const Change& ch : changes) {
+    if (ch.frame_index == static_cast<size_t>(-1)) continue;
+    if (ch.frame_index >= cs->frames.size()) {
+      fprintf(stderr, "jxltran: %s: frame %" PRIuS " out of range\n", opt,
+              ch.frame_index);
+      return false;
+    }
+    if (done[ch.frame_index]) {
+      fprintf(stderr, "jxltran: %s: frame %" PRIuS " given twice\n", opt,
+              ch.frame_index);
+      return false;
+    }
+    if (eligible(ch.frame_index, true) != 1) return false;
+    if (!apply(ch.frame_index, ch)) return false;
+    done[ch.frame_index] = true;
+  }
+  for (const Change& ch : changes) {
+    if (ch.frame_index != static_cast<size_t>(-1)) continue;
+    for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
+      if (done[fi]) continue;
+      if (only_frames != nullptr && !only_frames->empty() &&
+          !std::binary_search(only_frames->begin(), only_frames->end(), fi)) {
+        continue;
+      }
+      const int e = eligible(fi, false);
+      if (e < 0) return false;
+      if (e == 0) continue;
+      if (!apply(fi, ch)) return false;
+      done[fi] = true;
+    }
+  }
+  return true;
+}
+
+static bool IsRegularOrSkipProgressive(const FramedUnit& fu) {
+  return fu.frame.frame_type == kFrameTypeRegular ||
+         fu.frame.frame_type == kFrameTypeSkipProgressive;
+}
+
+std::string QmScaleSpecOf(const FrameHeader& fh) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u/%u", static_cast<unsigned>(fh.x_qm_scale),
+           static_cast<unsigned>(fh.b_qm_scale));
+  return buf;
+}
+
+bool ParseQmScaleSpec(const char* s, uint32_t* x, uint32_t* b) {
+  if (strlen(s) != 3 || s[1] != '/' || s[0] < '0' || s[0] > '7' ||
+      s[2] < '0' || s[2] > '7') {
+    return false;
+  }
+  *x = static_cast<uint32_t>(s[0] - '0');
+  *b = static_cast<uint32_t>(s[2] - '0');
+  return true;
+}
+
+bool ApplySetQmScale(ParsedCodestream* cs,
+                     const std::vector<QmScaleChange>& changes,
+                     const std::vector<size_t>* only_frames) {
+  static const char kOpt[] = "--set-qm-scale";
+  const bool xyb = cs->image.metadata.xyb_encoded;
+  const auto eligible = [&](size_t fi, bool explicit_frame) -> int {
+    const FramedUnit& fu = cs->frames[fi];
+    if (xyb && fu.frame.encoding == kFrameEncVarDCT &&
+        IsRegularOrSkipProgressive(fu)) {
+      return 1;
+    }
+    if (explicit_frame) {
+      fprintf(stderr,
+              "jxltran: %s: frame %" PRIuS
+              " is not a regular XYB VarDCT frame (no x_qm_scale / "
+              "b_qm_scale)\n",
+              kOpt, fi);
+      return -1;
+    }
+    return 0;
+  };
+  const auto apply = [&](size_t fi, const QmScaleChange& ch) -> bool {
+    cs->frames[fi].frame.x_qm_scale = ch.x;
+    cs->frames[fi].frame.b_qm_scale = ch.b;
+    return true;
+  };
+  return ApplyPerFrameChanges<QmScaleChange>(cs, changes, only_frames, kOpt,
+                                             eligible, apply);
+}
+
+std::string LfChanCorrSpecOf(const LfChanCorr& cc) {
+  if (cc.all_default) return "default";
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%u/%04x/%04x/%u/%u",
+           static_cast<unsigned>(cc.colour_factor),
+           static_cast<unsigned>(cc.base_x_f16),
+           static_cast<unsigned>(cc.base_b_f16),
+           static_cast<unsigned>(cc.x_factor_lf),
+           static_cast<unsigned>(cc.b_factor_lf));
+  std::string out = buf;
+  if (cc.colour_factor_selector >= 0) {
+    snprintf(buf, sizeof(buf), "/s%d", cc.colour_factor_selector);
+    out += buf;
+  }
+  return out;
+}
+
+bool ParseLfChanCorrSpec(const char* s, LfChanCorr* out) {
+  *out = LfChanCorr();
+  if (strcmp(s, "default") == 0) return true;
+  unsigned cf = 0;
+  unsigned bx = 0;
+  unsigned bb = 0;
+  unsigned xlf = 0;
+  unsigned blf = 0;
+  int sel = -1;
+  int consumed = 0;
+  if (sscanf(s, "%u/%4x/%4x/%u/%u%n", &cf, &bx, &bb, &xlf, &blf, &consumed) !=
+      5) {
+    return false;
+  }
+  const char* rest = s + consumed;
+  if (*rest != '\0') {
+    int c2 = 0;
+    if (sscanf(rest, "/s%d%n", &sel, &c2) != 1 || rest[c2] != '\0' ||
+        sel < 0 || sel > 3) {
+      return false;
+    }
+  }
+  if (xlf > 255 || blf > 255 || cf == 0) return false;
+  LfChanCorr cc;
+  cc.all_default = false;
+  cc.colour_factor = cf;
+  cc.base_x_f16 = static_cast<uint16_t>(bx);
+  cc.base_b_f16 = static_cast<uint16_t>(bb);
+  cc.x_factor_lf = static_cast<uint8_t>(xlf);
+  cc.b_factor_lf = static_cast<uint8_t>(blf);
+  cc.colour_factor_selector = sel;
+  if (sel >= 0 ? !U32SelectorFits(cf, kColourFactorDists[sel])
+               : U32CanonicalSelector(cf, kColourFactorDists) < 0) {
+    return false;
+  }
+  if (sel >= 0 && sel == U32CanonicalSelector(cf, kColourFactorDists)) {
+    cc.colour_factor_selector = -1;
+  }
+  if (!std::isfinite(F16BitsToFloat(cc.base_x_f16)) ||
+      !std::isfinite(F16BitsToFloat(cc.base_b_f16)) ||
+      std::fabs(F16BitsToFloat(cc.base_x_f16)) > 4.f ||
+      std::fabs(F16BitsToFloat(cc.base_b_f16)) > 4.f) {
+    return false;
+  }
+  *out = cc;
+  return true;
+}
+
+static int LfChanCorrEligible(const ParsedCodestream& cs, size_t fi,
+                              bool explicit_frame, const char* opt) {
+  const FramedUnit& fu = cs.frames[fi];
+  if (!IsRegularOrSkipProgressive(fu) ||
+      fu.frame.encoding != kFrameEncVarDCT) {
+    if (explicit_frame) {
+      fprintf(stderr,
+              "jxltran: %s: frame %" PRIuS
+              " is not a regular / skip-progressive VarDCT frame\n",
+              opt, fi);
+      return -1;
+    }
+    return 0;
+  }
+  if (!fu.lf_global_chan_corr_parsed) {
+    fprintf(stderr,
+            "jxltran: %s: could not locate LfChannelCorrelation in frame "
+            "%" PRIuS " (LF-global parse failed or unsupported layout)\n",
+            opt, fi);
+    return -1;
+  }
+  return QuantRegionEditable(fu, fi, opt) ? 1 : -1;
+}
+
+bool ApplySetLfChanCorr(ParsedCodestream* cs,
+                        const std::vector<LfChanCorrChange>& changes,
+                        const std::vector<size_t>* only_frames) {
+  static const char kOpt[] = "--set-lf-chan-corr";
+  const auto eligible = [&](size_t fi, bool explicit_frame) -> int {
+    return LfChanCorrEligible(*cs, fi, explicit_frame, kOpt);
+  };
+  const auto apply = [&](size_t fi, const LfChanCorrChange& ch) -> bool {
+    FramedUnit& fu = cs->frames[fi];
+    if (fu.lf_global_chan_corr == ch.cc) return true;
+    fu.lf_global_chan_corr = ch.cc;
+    return RepackLfGlobalQuantRegion(fu, fi, 0, kOpt);
+  };
+  return ApplyPerFrameChanges<LfChanCorrChange>(cs, changes, only_frames, kOpt,
+                                                eligible, apply);
+}
+
+// Number of ×0.8 qm_scale steps towards |s|, rounded towards zero so the HF
+// never changes more than requested (0.8^k itself is hit exactly).
+static int SaturationQmSteps(double s) {
+  const double n = std::log(s) / std::log(0.8);
+  return n >= 0 ? static_cast<int>(std::floor(n + 1e-6))
+                : static_cast<int>(std::ceil(n - 1e-6));
+}
+
+// LfChannelCorrelation after scaling the chroma by |s_hf| (HF, via
+// colour_factor and the base correlations) and by |s_lf| (LF, via
+// x/b_factor_lf), rounded towards less change where a field is an integer.
+static LfChanCorr ScaleLfChanCorr(const LfChanCorr& in, double s_hf,
+                                  double s_lf) {
+  const LfChanCorr d;  // defaults
+  const LfChanCorr& o = in.all_default ? d : in;
+  const double cf = o.colour_factor;
+  const double bx = F16BitsToFloat(o.base_x_f16);
+  const double bb = F16BitsToFloat(o.base_b_f16);
+  const double t = cf / s_hf;
+  double cfn = s_hf < 1 ? std::floor(t + 1e-9) : std::ceil(t - 1e-9);
+  cfn = std::min(65793.0, std::max(2.0, cfn));
+  LfChanCorr n;
+  n.all_default = false;
+  n.colour_factor = static_cast<uint32_t>(cfn);
+  n.base_x_f16 = FloatToF16Bits(static_cast<float>(s_hf * bx));
+  n.base_b_f16 = FloatToF16Bits(static_cast<float>(1.0 + s_hf * (bb - 1.0)));
+  const double bxn = F16BitsToFloat(n.base_x_f16);
+  const double bbn = F16BitsToFloat(n.base_b_f16);
+  // LF: YtoX = base_x + (x_factor_lf - 128) / colour_factor should become
+  // s_lf times the original (for B: YtoB - 1).
+  const double kx = s_lf * (bx + (o.x_factor_lf - 128.0) / cf);
+  const double kb = s_lf * (bb - 1.0 + (o.b_factor_lf - 128.0) / cf);
+  const double xlf = 128.0 + std::round((kx - bxn) * cfn);
+  const double blf = 128.0 + std::round((kb + 1.0 - bbn) * cfn);
+  n.x_factor_lf = static_cast<uint8_t>(std::min(255.0, std::max(0.0, xlf)));
+  n.b_factor_lf = static_cast<uint8_t>(std::min(255.0, std::max(0.0, blf)));
+  if (n.colour_factor == d.colour_factor && n.base_x_f16 == d.base_x_f16 &&
+      n.base_b_f16 == d.base_b_f16 && n.x_factor_lf == d.x_factor_lf &&
+      n.b_factor_lf == d.b_factor_lf) {
+    return d;
+  }
+  return n;
+}
+
+bool ApplySaturation(ParsedCodestream* cs, float s,
+                     const std::vector<size_t>* only_frames,
+                     SaturationReport* report) {
+  static const char kOpt[] = "--saturation";
+  *report = SaturationReport();
+  if (!std::isfinite(s) || s <= 0.f) {
+    fprintf(stderr, "jxltran: %s: factor must be a positive finite float\n",
+            kOpt);
+    return false;
+  }
+  if (std::fabs(s - 1.f) <= 1e-6f) return true;
+  const bool xyb = cs->image.metadata.xyb_encoded;
+  const int d = SaturationQmSteps(s);
+  for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
+    if (only_frames != nullptr && !only_frames->empty() &&
+        !std::binary_search(only_frames->begin(), only_frames->end(), fi)) {
+      continue;
+    }
+    FramedUnit& fu = cs->frames[fi];
+    if (!IsRegularOrSkipProgressive(fu)) continue;
+    if (fu.frame.encoding == kFrameEncModular) {
+      report->modular_skipped.push_back(fi);
+      continue;
+    }
+    // With an LF frame (progressive DC) the LF image comes from that Modular
+    // frame and this frame's LF dequantization is unused.
+    const bool uses_lf_frame = (fu.frame.flags & kFrameFlagUseLfFrame) != 0;
+    char lf_desc[64];
+    if (uses_lf_frame) {
+      report->lf_frame_users.push_back(fi);
+      snprintf(lf_desc, sizeof(lf_desc), "LF unchanged (LF frame)");
+    } else {
+      const float m[3] = {s, 1.f, s};
+      const std::vector<size_t> one{fi};
+      if (!ApplyLfDcQuantMul(cs, true, m, &one)) return false;
+      report->lf_frames.push_back(fi);
+      snprintf(lf_desc, sizeof(lf_desc), "LF ×%.3g", static_cast<double>(s));
+    }
+    char line[256];
+    if (!xyb) {
+      report->ycbcr_frames.push_back(fi);
+      snprintf(line, sizeof(line), "frame %" PRIuS ": %s (Cb, Cr) only", fi,
+               lf_desc);
+      report->lines.push_back(line);
+      continue;
+    }
+    FrameHeader& fh = fu.frame;
+    const int x_new = std::min(7, std::max(0, static_cast<int>(fh.x_qm_scale) + d));
+    const int b_new = std::min(7, std::max(0, static_cast<int>(fh.b_qm_scale) + d));
+    const int dx = x_new - static_cast<int>(fh.x_qm_scale);
+    const int db = b_new - static_cast<int>(fh.b_qm_scale);
+    const double shx = std::pow(0.8, dx);
+    const double shb = std::pow(0.8, db);
+    // colour_factor is shared: if a clamp made X and B differ, use the step
+    // closest to 1 (less change).
+    const int dcf = std::abs(dx) <= std::abs(db) ? dx : db;
+    const double scf = std::pow(0.8, dcf);
+    fh.x_qm_scale = static_cast<uint32_t>(x_new);
+    fh.b_qm_scale = static_cast<uint32_t>(b_new);
+    std::string cfl;
+    if (dcf != 0) {
+      if (LfChanCorrEligible(*cs, fi, true, kOpt) != 1) return false;
+      const LfChanCorr before = fu.lf_global_chan_corr;
+      const LfChanCorr after =
+          ScaleLfChanCorr(before, scf, uses_lf_frame ? 1.0 : s);
+      if (after != before) {
+        fu.lf_global_chan_corr = after;
+        if (!RepackLfGlobalQuantRegion(fu, fi, 0, kOpt)) return false;
+      }
+      char b2[96];
+      snprintf(b2, sizeof(b2), ", CfL colour_factor %u -> %u",
+               static_cast<unsigned>(before.all_default ? 84
+                                                        : before.colour_factor),
+               static_cast<unsigned>(after.all_default ? 84
+                                                       : after.colour_factor));
+      cfl = b2;
+    }
+    if (dx == db) {
+      snprintf(line, sizeof(line), "frame %" PRIuS ": %s, HF ×%.3g%s", fi,
+               lf_desc, shx, cfl.c_str());
+    } else {
+      snprintf(line, sizeof(line), "frame %" PRIuS ": %s, HF ×%.3g (X) ×%.3g (B)%s",
+               fi, lf_desc, shx, shb, cfl.c_str());
+    }
+    report->lines.push_back(line);
+  }
   return true;
 }
 
