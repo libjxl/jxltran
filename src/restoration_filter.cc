@@ -253,13 +253,14 @@ bool WriteParsedRestorationFilter(BitWriter& bw, bool modular_frame,
 }
 
 ParsedRestorationFilter DefaultRestorationFilter(bool modular_frame) {
+  // lib/jxl/loop_filter.cc field defaults, which the all_default bit stands
+  // for: Gaborish with default weights and two EPF passes, for modular frames
+  // too (with epf_sigma_for_modular 1.0).
   ParsedRestorationFilter rf;
   rf.all_default = false;
   rf.gab = true;
   rf.gab_custom = false;
-  // lib/jxl/enc_frame.cc LoopFilterFromParams: modular defaults to no EPF;
-  // VarDCT uses two EPF passes when loop filter is fully specified.
-  rf.epf_iters = modular_frame ? 0u : 2u;
+  rf.epf_iters = 2;
   rf.epf_sharp_custom = false;
   rf.epf_weight_custom = false;
   rf.epf_sigma_custom = false;

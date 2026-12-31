@@ -373,4 +373,86 @@ void ComputeQuantBiasUndoToImplicitDefault(const ImageMetadata& meta,
   }
 }
 
+std::string OpsinSpecOf(const ImageMetadata& meta) {
+  if (meta.default_m) return "default";
+  const OpsinInverseMatrix& m = meta.opsin_inverse_matrix;
+  if (m.all_default) return "implicit";
+  std::string out;
+  char b[8];
+  const auto put = [&](uint16_t v) {
+    snprintf(b, sizeof(b), "%04x", static_cast<unsigned>(v));
+    out += b;
+  };
+  for (uint16_t v : m.inv_mat) put(v);
+  for (uint16_t v : m.opsin_biases) put(v);
+  for (uint16_t v : m.quant_biases) put(v);
+  return out;
+}
+
+bool ApplySetOpsin(ParsedCodestream* cs, const std::string& spec) {
+  ImageMetadata* meta = &cs->image.metadata;
+  if (!meta->xyb_encoded) {
+    fprintf(stderr, "jxltran: --set-opsin requires an XYB-encoded image\n");
+    return false;
+  }
+  const bool custom_weights = meta->cw_mask != 0 || !meta->up2_weight.empty() ||
+                              !meta->up4_weight.empty() ||
+                              !meta->up8_weight.empty();
+  if (spec == "default") {
+    if (custom_weights) {
+      fprintf(stderr,
+              "jxltran: --set-opsin=default: the image has custom upsampling "
+              "weights; use 'implicit'\n");
+      return false;
+    }
+    meta->default_m = true;
+    meta->opsin_inverse_matrix = OpsinInverseMatrix{};
+    return true;
+  }
+  if (spec == "implicit") {
+    meta->default_m = false;
+    meta->opsin_inverse_matrix = OpsinInverseMatrix{};
+    return true;
+  }
+  if (spec.size() != 64) {
+    fprintf(stderr,
+            "jxltran: --set-opsin expects 'default', 'implicit' or 64 hex "
+            "digits, got '%s'\n",
+            spec.c_str());
+    return false;
+  }
+  uint16_t v[16];
+  for (size_t i = 0; i < 16; ++i) {
+    uint32_t x = 0;
+    for (size_t k = 0; k < 4; ++k) {
+      const char c = spec[i * 4 + k];
+      x <<= 4;
+      if (c >= '0' && c <= '9') {
+        x |= static_cast<uint32_t>(c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        x |= static_cast<uint32_t>(c - 'a' + 10);
+      } else if (c >= 'A' && c <= 'F') {
+        x |= static_cast<uint32_t>(c - 'A' + 10);
+      } else {
+        fprintf(stderr, "jxltran: --set-opsin: bad hex digit in '%s'\n",
+                spec.c_str());
+        return false;
+      }
+    }
+    if ((x & 0x7c00u) == 0x7c00u) {
+      fprintf(stderr, "jxltran: --set-opsin: non-finite F16 value in '%s'\n",
+              spec.c_str());
+      return false;
+    }
+    v[i] = static_cast<uint16_t>(x);
+  }
+  meta->default_m = false;
+  OpsinInverseMatrix* oim = &meta->opsin_inverse_matrix;
+  oim->all_default = false;
+  for (int k = 0; k < 9; ++k) oim->inv_mat[k] = v[k];
+  for (int k = 0; k < 3; ++k) oim->opsin_biases[k] = v[9 + k];
+  for (int k = 0; k < 4; ++k) oim->quant_biases[k] = v[12 + k];
+  return true;
+}
+
 }  // namespace jxltran

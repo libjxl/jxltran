@@ -64,6 +64,9 @@ struct FramedUnit {
   // codeword (permutation flag + optional Lehmer entropy + pad). Zero when
   // there is no TOC (num_toc_entries==0).
   size_t toc_bits_before_sizes = 0;
+  // |toc_perm| as parsed; while they match, the writer can copy the original
+  // permutation bits instead of re-encoding them.
+  std::vector<uint32_t> toc_perm_parsed;
 
   // Photon-noise DC-global splice (see ApplyPhotonNoiseIso). Patch point is an
   // absolute codestream bit index (from first codestream byte = bit 0).
@@ -136,6 +139,9 @@ struct FramedUnit {
   // Zero-bits appended after the LF-global chunk0 tail when replacing the
   // quantizer bundle if (new_len - old_len) mod 8 != 0 (chunk0 stays byte-sized).
   uint8_t lf_global_quantizer_tail_pad_bits = 0;
+  // Zero bits removed from the LF-global chunk0 tail instead (undo of an edit
+  // that appended |lf_global_quantizer_tail_pad_bits|).
+  uint8_t lf_global_quantizer_tail_trim_bits = 0;
   // Re-encoded spline entropy (LF-global bit range); see ApplySplinesFromFile.
   bool spline_edit = false;
   int64_t spline_edit_delta_bits = 0;

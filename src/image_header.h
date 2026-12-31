@@ -231,6 +231,13 @@ struct ImageHeader {
 // Returns false if the signature is invalid or the bitstream is malformed.
 bool ReadImageHeader(BitReader& br, ImageHeader* hdr);
 
+// True when |m| holds only decoder defaults, i.e. libjxl would write it as
+// the single all_default bit.
+bool ImageMetadataEqualsAllDefault(const ImageMetadata& m);
+
+// True when |a| and |b| would be written as the same bits.
+bool ImageMetadataBitsEqual(const ImageMetadata& a, const ImageMetadata& b);
+
 // Writes the JXL image header (including the 0xFF0A signature) to |bw|.
 // If hdr.metadata.colour_encoding.want_icc is true, the ICC entropy-coded
 // bits are copied verbatim from |original_data| (the original codestream

@@ -223,12 +223,35 @@ bool ApplyPhotonNoiseWeights(ParsedCodestream* cs, bool change,
 bool ApplyLfDcQuantMul(ParsedCodestream* cs, bool change, const float mul_xyb[3],
                        const std::vector<size_t>* only_frames = nullptr);
 
+// LF channel dequantization bundle for --set-lf-dc-quant: "default" (1-bit
+// all-default form) or 12 hex digits = the three explicit F16 wire values
+// (x, y, b), always written as the 49-bit explicit form (bit-exact).
+struct LfDcQuantSpec {
+  bool all_default = true;
+  uint16_t f16[3] = {0, 0, 0};
+};
+std::string LfDcQuantSpecOf(const FramedUnit& fu);
+bool ParseLfDcQuantSpec(const char* s, LfDcQuantSpec* out);
+// |frame_index| == npos: every regular / skip-progressive frame (or those in
+// |only_frames|) not named explicitly.
+struct LfDcQuantChange {
+  size_t frame_index = static_cast<size_t>(-1);
+  LfDcQuantSpec spec;
+};
+bool ApplySetLfDcQuant(ParsedCodestream* cs,
+                       const std::vector<LfDcQuantChange>& changes,
+                       const std::vector<size_t>* only_frames);
+
 // VarDCT only: replaces the U32 `global_scale` in the QuantizerParams bundle
 // (libjxl Quantizer::Decode) immediately after LF dequant in LF-global section 0.
 // Leaves `quant_dc` unchanged from the parsed codestream. Same spline / TOC-strip
 // constraints as |ApplyLfDcQuantMul| (non-empty TOC permutations are fine).
-bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change, uint32_t global_scale,
-                        const std::vector<size_t>* only_frames = nullptr);
+// |unpad_bits| (frame -> 1..7): remove that many zero bits from the LF-global
+// chunk0 tail instead of padding (exact undo of an edit that padded).
+bool ApplyLfGlobalScale(
+    ParsedCodestream* cs, bool change, uint32_t global_scale,
+    const std::vector<size_t>* only_frames = nullptr,
+    const std::vector<std::pair<size_t, uint8_t>>* unpad_bits = nullptr);
 
 // Summary from the last successful per-frame decisions inside
 // |ApplySplinesFromFile| (optional).
@@ -301,6 +324,43 @@ bool ApplySetFrameNames(
     const std::vector<std::pair<size_t, std::vector<uint8_t>>>&
         frame_index_name);
 
+// Loop filter (restoration filter) bundle for --set-loop-filter. "default" is
+// the 1-bit all-default form; otherwise hex of the serialized bundle, as
+// LoopFilterBundleSpec produces it (bit-exact).
+struct LoopFilterSpec {
+  bool all_default = true;
+  std::vector<uint8_t> bundle;  // serialized bits, zero-padded
+};
+std::string LoopFilterBundleSpec(const ParsedRestorationFilter& rf,
+                                 bool modular_frame);
+bool ParseLoopFilterSpec(const char* s, LoopFilterSpec* out);
+
+// One --set-loop-filter entry; |frame_index| == npos means every frame that
+// carries a loop filter (regular / skip-progressive), or those in
+// |only_frames| when given.
+struct LoopFilterChange {
+  size_t frame_index = static_cast<size_t>(-1);
+  LoopFilterSpec spec;
+};
+bool ApplySetLoopFilter(ParsedCodestream* cs,
+                        const std::vector<LoopFilterChange>& changes,
+                        const std::vector<size_t>* only_frames);
+
+// Adaptive LF smoothing only exists in VarDCT regular / skip-progressive
+// frames that do not take their LF from an LF frame.
+bool FrameHasAdaptiveLfSmoothingFlag(const FrameHeader& fh);
+// True when a decoder would run adaptive LF smoothing on this frame.
+bool FrameAdaptiveLfSmoothingOn(const FrameHeader& fh);
+
+// Sets or clears kSkipAdaptiveDCSmoothing on eligible frames (optionally only
+// |only_frames|). Enabling smoothing on a chroma-subsampled frame only warns:
+// libjxl rejects that today, but the output is wanted for testing future
+// decoders. |changed| receives the frames actually
+// flipped and |eligible| the number of eligible frames in scope.
+bool ApplyAdaptiveLfSmoothing(ParsedCodestream* cs, bool on,
+                              const std::vector<size_t>* only_frames,
+                              std::vector<size_t>* changed, size_t* eligible);
+
 // One --set-frame-types entry: the target type plus, optionally, header fields
 // to restore alongside it. A reference-only header carries no blending info,
 // is_last, origin or duration, so a conversion away from it invents defaults;
@@ -344,37 +404,45 @@ bool ApplySetFrameTypes(ParsedCodestream* cs,
 // other operations, so frames dropped by --keep-frames no longer count.
 bool ValidateFrameTypesDecodable(const ParsedCodestream& cs);
 
-// When |ApplyKeepListedFrames| is a full permutation (every codestream frame
-// index 0..n-1 appears exactly once), optional |undo_out| records enough to
-// invert the reorder and restore |is_last| / |save_as_reference|.
+// When |ApplyKeepListedFrames| keeps every codestream frame at least once,
+// optional |undo_out| records enough to invert the reorder and restore
+// |is_last| / |save_as_reference|.
 struct KeepReorderUndoSpec {
+  // Source frame index of each output frame. May repeat an index; every
+  // source frame appears at least once (otherwise no undo is recorded).
   std::vector<size_t> forward_order;
-  std::vector<std::pair<bool, uint32_t>> tail_before;
+  // Source frame headers before the reorder.
+  std::vector<FrameHeader> headers_before;
+  // Per source frame: the undo reorder alone would not bring back its
+  // is_last / save_as_reference, so the undo must set them explicitly.
+  std::vector<uint8_t> tail_fix;
   void clear() {
     forward_order.clear();
-    tail_before.clear();
+    headers_before.clear();
+    tail_fix.clear();
   }
 };
 
-bool ApplyKeepListedFramesReorderInverse(ParsedCodestream* cs,
-                                         const KeepReorderUndoSpec& undo);
-
-// Keep only the listed codestream frames, in the order given (first mention
-// wins; duplicate indices are skipped). Verbatim frame bytes are
-// preserved; |is_last| is fixed on the last kept frame. The last kept frame
+// Keep only the listed codestream frames, in the order given; an index may
+// repeat (the frame is copied). Verbatim frame bytes are preserved; |is_last| is fixed on the last kept frame. The last kept frame
 // must be regular or skip-progressive (not LF-only / reference-only tail).
-// After reorder, each non-last frame's |save_as_reference| is set to the
-// primary |blending_info.source| of the following frame when that field is
-// serialized (so reference slots line up with the new decode order).
+// After reorder, a non-last frame now followed by a different frame gets its
+// |save_as_reference| set to the primary |blending_info.source| of the
+// following frame when that field is serialized (so reference slots line up
+// with the new decode order); frames keeping their successor keep their slot.
 // Returns false if an index is out of range or the tail constraint fails.
 // |out_changed| is set when the frame list or any |is_last| / save_as_reference
 // field changed relative to a full identity keep 0..n-1 (optional).
-// |undo_out|: when non-null and the keep is a full bijective reorder, filled for
-// |ApplyKeepListedFramesReorderInverse| / --check_reversible.
+// |undo_out|: when non-null and every source frame is kept at least once,
+// filled for the reversible_undo command (undo keeps first occurrences).
+// Prints a warning when a kept frame now reads a reference slot (blending
+// base, patches) filled by a different frame than before in a way that
+// changes how it decodes.
 bool ApplyKeepListedFrames(ParsedCodestream* cs,
                            const std::vector<size_t>& frames_in_order,
                            bool* out_changed = nullptr,
-                           KeepReorderUndoSpec* undo_out = nullptr);
+                           KeepReorderUndoSpec* undo_out = nullptr,
+                           bool warn_dependencies = true);
 
 // Blend override for one codestream frame (regular / skip-progressive only).
 // |mode| is always applied (0–4 or spec slug at CLI). Optional fields are applied

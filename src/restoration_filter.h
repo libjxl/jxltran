@@ -63,8 +63,8 @@ bool ReadParsedRestorationFilter(BitReader& br, bool modular_frame,
 bool WriteParsedRestorationFilter(BitWriter& bw, bool modular_frame,
                                   const ParsedRestorationFilter& rf);
 
-// lib/jxl/loop_filter.cc defaults when the bitstream uses restoration
-// !all_default with implicit gab / EPF defaults (not a single all_default bit).
+// The loop filter an all_default bundle stands for, with every field filled in
+// (all_default itself false), so edits can start from it.
 ParsedRestorationFilter DefaultRestorationFilter(bool modular_frame);
 
 // IEEE binary16 <-> float32 (for F16 fields in the bitstream).

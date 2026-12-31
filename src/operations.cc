@@ -299,6 +299,19 @@ bool ApplyCrop(ParsedCodestream* cs, int32_t dx, int32_t dy, uint32_t new_w,
     return true;
   }
 
+  // LF frames cannot carry their own crop (no custom size or origin): their
+  // size follows the image size, so their data would no longer match.
+  for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
+    if (cs->frames[fi].frame.frame_type == kFrameTypeLF) {
+      fprintf(stderr,
+              "jxltran: --crop: frame %" PRIuS
+              " is an LF frame (progressive DC), whose size is tied to the "
+              "image size; cropping such files is not supported\n",
+              fi);
+      return false;
+    }
+  }
+
   cs->image.size.width = new_w;
   cs->image.size.height = new_h;
 
@@ -577,6 +590,97 @@ void EffectiveGabWeights(const ParsedRestorationFilter& rf, float w1_out[3],
 }
 
 }  // namespace
+
+std::string LoopFilterBundleSpec(const ParsedRestorationFilter& rf,
+                                 bool modular_frame) {
+  if (rf.all_default) return "default";
+  BitWriter bw;
+  if (!WriteParsedRestorationFilter(bw, modular_frame, rf)) return "";
+  bw.ZeroPadToByte();
+  static const char kHex[] = "0123456789abcdef";
+  std::string out;
+  for (uint8_t b : bw.TakeBytes()) {
+    out.push_back(kHex[b >> 4]);
+    out.push_back(kHex[b & 15]);
+  }
+  return out;
+}
+
+bool ParseLoopFilterSpec(const char* s, LoopFilterSpec* out) {
+  *out = LoopFilterSpec();
+  if (strcmp(s, "default") == 0) return true;
+  const size_t n = strlen(s);
+  if (n == 0 || n % 2 != 0) return false;
+  out->all_default = false;
+  for (size_t i = 0; i < n; i += 2) {
+    int v = 0;
+    for (size_t k = i; k < i + 2; ++k) {
+      const char c = static_cast<char>(tolower(static_cast<unsigned char>(s[k])));
+      if (c >= '0' && c <= '9') {
+        v = v * 16 + (c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        v = v * 16 + (c - 'a' + 10);
+      } else {
+        return false;
+      }
+    }
+    out->bundle.push_back(static_cast<uint8_t>(v));
+  }
+  return true;
+}
+
+bool ApplySetLoopFilter(ParsedCodestream* cs,
+                        const std::vector<LoopFilterChange>& changes,
+                        const std::vector<size_t>* only_frames) {
+  const auto apply = [&](size_t fi, const LoopFilterSpec& spec) -> bool {
+    FrameHeader& fh = cs->frames[fi].frame;
+    ParsedRestorationFilter rf;
+    if (spec.all_default) {
+      rf.all_default = true;
+    } else {
+      // Parsed per frame: which fields are present depends on its encoding.
+      BitReader br(spec.bundle.data(), spec.bundle.size());
+      if (!ReadParsedRestorationFilter(br, fh.encoding == kFrameEncModular,
+                                       &rf) ||
+          !br.ok()) {
+        fprintf(stderr,
+                "jxltran: --set-loop-filter: invalid loop filter bundle for "
+                "frame %" PRIuS "\n",
+                fi);
+        return false;
+      }
+    }
+    fh.restoration = rf;
+    fh.rf_reencode = true;
+    return true;
+  };
+  const auto has_loop_filter = [&](size_t fi) {
+    const uint32_t ft = cs->frames[fi].frame.frame_type;
+    return ft == kFrameTypeRegular || ft == kFrameTypeSkipProgressive;
+  };
+  for (const LoopFilterChange& ch : changes) {
+    if (ch.frame_index != static_cast<size_t>(-1)) {
+      if (ch.frame_index >= cs->frames.size() ||
+          !has_loop_filter(ch.frame_index)) {
+        fprintf(stderr,
+                "jxltran: --set-loop-filter: frame %" PRIuS
+                " does not exist or has no loop filter\n",
+                ch.frame_index);
+        return false;
+      }
+      if (!apply(ch.frame_index, ch.spec)) return false;
+      continue;
+    }
+    for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
+      if (only_frames != nullptr && !only_frames->empty() &&
+          !std::binary_search(only_frames->begin(), only_frames->end(), fi)) {
+        continue;
+      }
+      if (has_loop_filter(fi) && !apply(fi, ch.spec)) return false;
+    }
+  }
+  return true;
+}
 
 bool ApplyGabArgs(ParsedCodestream* cs, const GabArgs& args,
                   const std::vector<size_t>* only_frames) {
@@ -1253,13 +1357,13 @@ static constexpr float kLfDcQuantWireDefault[3] = {1.0f / 32.0f, 1.0f / 4.0f,
 // space (pre-scale F16 domain).
 static constexpr float kLfDcQuantWireMinPositive = 1e-12f;
 
-static bool PackLfDcQuantNewRegion49(const float wire[3],
+static bool PackLfDcQuantNewRegion49(const uint16_t wire_bits[3],
                                      std::vector<uint8_t>* out_bytes,
                                      size_t* out_bit_len) {
   BitWriter bw;
   bw.WriteBits(1, 0);
   for (int c = 0; c < 3; ++c) {
-    bw.WriteF16(FloatToF16Bits(wire[c]));
+    bw.WriteF16(wire_bits[c]);
   }
   *out_bit_len = bw.bit_pos();
   *out_bytes = bw.TakeBytes();
@@ -1496,6 +1600,92 @@ bool ApplyPhotonNoiseWeights(ParsedCodestream* cs, bool change,
   return true;
 }
 
+// Re-encodes the LF channel dequantization bundle of |fu| (all-default 1-bit
+// form, or explicit F16 |wire_bits|) and splices it into LF-global section 0.
+static bool SpliceLfDcQuantBundle(FramedUnit& fu, size_t fi,
+                                  bool implicit_default_wire,
+                                  const uint16_t wire_bits[3],
+                                  const char* opt) {
+  std::vector<uint8_t> packed;
+  size_t nbits = 0;
+  const size_t old_len = fu.lf_global_dc_quant_rel_region_old_len_bits;
+  if (implicit_default_wire) {
+    // Match libjxl's compact bundle (ReadLfGlobalThroughNoise): a single 1
+    // bit selects implicit defaults instead of 1 + 3×F16 explicit wire values.
+    BitWriter bwb;
+    bwb.WriteBits(1, 1);
+    packed = bwb.TakeBytes();
+    nbits = bwb.bit_pos();
+  } else if (!PackLfDcQuantNewRegion49(wire_bits, &packed, &nbits)) {
+    fprintf(stderr,
+            "jxltran: %s: failed to encode LF dequant bundle "
+            "(frame %" PRIuS ")\n",
+            opt, fi);
+    return false;
+  }
+
+  const int64_t bit_delta = static_cast<int64_t>(nbits) -
+                            static_cast<int64_t>(old_len);
+  const int64_t delta_bytes = bit_delta / 8;
+  if (bit_delta != delta_bytes * 8) {
+    fprintf(stderr,
+            "jxltran: %s: internal bit delta error (frame %" PRIuS
+            ")\n",
+            opt, fi);
+    return false;
+  }
+
+  size_t p0 = 0;
+  if (!PhysicalStreamIndexForLogical0(fu, &p0)) {
+    fprintf(stderr,
+            "jxltran: %s: invalid TOC (frame %" PRIuS ")\n",
+            opt, fi);
+    return false;
+  }
+  if (p0 >= fu.toc_decoded_sizes.size()) {
+    fprintf(stderr,
+            "jxltran: %s: TOC index out of range (frame %" PRIuS
+            ")\n",
+            opt, fi);
+    return false;
+  }
+  const int64_t new_sz =
+      static_cast<int64_t>(fu.toc_decoded_sizes[p0]) + delta_bytes;
+  if (new_sz < 0 || new_sz > static_cast<int64_t>(UINT32_MAX)) {
+    fprintf(stderr,
+            "jxltran: %s: TOC section 0 size overflow (frame %" PRIuS
+            ")\n",
+            opt, fi);
+    return false;
+  }
+  fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(new_sz);
+  const int64_t new_body =
+      static_cast<int64_t>(fu.body_bit_length) + bit_delta;
+  if (new_body < 0) {
+    fprintf(stderr,
+            "jxltran: %s: body length underflow (frame %" PRIuS
+            ")\n",
+            opt, fi);
+    return false;
+  }
+  fu.body_bit_length = static_cast<size_t>(new_body);
+
+  fu.lf_global_dc_quant_edit = true;
+  fu.lf_global_dc_quant_delta_bytes = static_cast<int32_t>(delta_bytes);
+  fu.lf_global_dc_quant_toc_reencode = (delta_bytes != 0);
+  fu.lf_global_dc_quant_new_region_bits = std::move(packed);
+  fu.lf_global_dc_quant_new_region_len_bits = nbits;
+  fu.lf_global_dc_quant_all_default = implicit_default_wire;
+  if (implicit_default_wire) {
+    fu.lf_global_dc_quant_f16_bits.fill(0);
+  } else {
+    for (int c = 0; c < 3; ++c) {
+      fu.lf_global_dc_quant_f16_bits[static_cast<size_t>(c)] = wire_bits[c];
+    }
+  }
+  return true;
+}
+
 bool ApplyLfDcQuantMul(ParsedCodestream* cs, bool change, const float mul[3],
                        const std::vector<size_t>* only_frames) {
   if (!change) return true;
@@ -1603,88 +1793,142 @@ bool ApplyLfDcQuantMul(ParsedCodestream* cs, bool change, const float mul[3],
       }
     }
 
-    std::vector<uint8_t> packed;
-    size_t nbits = 0;
+    uint16_t wire_bits[3];
+    for (int c = 0; c < 3; ++c) wire_bits[c] = FloatToF16Bits(wire[c]);
     const bool implicit_default_wire =
-        FloatToF16Bits(wire[0]) == FloatToF16Bits(kLfDcQuantWireDefault[0]) &&
-        FloatToF16Bits(wire[1]) == FloatToF16Bits(kLfDcQuantWireDefault[1]) &&
-        FloatToF16Bits(wire[2]) == FloatToF16Bits(kLfDcQuantWireDefault[2]);
-    if (implicit_default_wire) {
-      // Match libjxl's compact bundle (ReadLfGlobalThroughNoise): a single 1
-      // bit selects implicit defaults instead of 1 + 3×F16 explicit wire values.
-      BitWriter bwb;
-      bwb.WriteBits(1, 1);
-      packed = bwb.TakeBytes();
-      nbits = bwb.bit_pos();
-    } else if (!PackLfDcQuantNewRegion49(wire, &packed, &nbits)) {
-      fprintf(stderr,
-              "jxltran: --lf-dc-quant-mul: failed to encode LF dequant bundle "
-              "(frame %" PRIuS ")\n",
-              fi);
+        wire_bits[0] == FloatToF16Bits(kLfDcQuantWireDefault[0]) &&
+        wire_bits[1] == FloatToF16Bits(kLfDcQuantWireDefault[1]) &&
+        wire_bits[2] == FloatToF16Bits(kLfDcQuantWireDefault[2]);
+    if (!SpliceLfDcQuantBundle(fu, fi, implicit_default_wire, wire_bits,
+                               "--lf-dc-quant-mul")) {
       return false;
-    }
-
-    const int64_t bit_delta = static_cast<int64_t>(nbits) -
-                              static_cast<int64_t>(old_len);
-    const int64_t delta_bytes = bit_delta / 8;
-    if (bit_delta != delta_bytes * 8) {
-      fprintf(stderr,
-              "jxltran: --lf-dc-quant-mul: internal bit delta error (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-
-    size_t p0 = 0;
-    if (!PhysicalStreamIndexForLogical0(fu, &p0)) {
-      fprintf(stderr,
-              "jxltran: --lf-dc-quant-mul: invalid TOC (frame %" PRIuS ")\n", fi);
-      return false;
-    }
-    if (p0 >= fu.toc_decoded_sizes.size()) {
-      fprintf(stderr,
-              "jxltran: --lf-dc-quant-mul: TOC index out of range (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    const int64_t new_sz =
-        static_cast<int64_t>(fu.toc_decoded_sizes[p0]) + delta_bytes;
-    if (new_sz < 0 || new_sz > static_cast<int64_t>(UINT32_MAX)) {
-      fprintf(stderr,
-              "jxltran: --lf-dc-quant-mul: TOC section 0 size overflow (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(new_sz);
-    const int64_t new_body =
-        static_cast<int64_t>(fu.body_bit_length) + bit_delta;
-    if (new_body < 0) {
-      fprintf(stderr,
-              "jxltran: --lf-dc-quant-mul: body length underflow (frame %" PRIuS
-              ")\n",
-              fi);
-      return false;
-    }
-    fu.body_bit_length = static_cast<size_t>(new_body);
-
-    fu.lf_global_dc_quant_edit = true;
-    fu.lf_global_dc_quant_delta_bytes = static_cast<int32_t>(delta_bytes);
-    fu.lf_global_dc_quant_toc_reencode = (delta_bytes != 0);
-    fu.lf_global_dc_quant_new_region_bits = std::move(packed);
-    fu.lf_global_dc_quant_new_region_len_bits = nbits;
-    fu.lf_global_dc_quant_all_default = implicit_default_wire;
-    if (implicit_default_wire) {
-      fu.lf_global_dc_quant_f16_bits.fill(0);
-    } else {
-      for (int c = 0; c < 3; ++c) {
-        fu.lf_global_dc_quant_f16_bits[static_cast<size_t>(c)] =
-            FloatToF16Bits(wire[c]);
-      }
     }
   }
 
+  return true;
+}
+
+std::string LfDcQuantSpecOf(const FramedUnit& fu) {
+  if (fu.lf_global_dc_quant_all_default) return "default";
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04x%04x%04x",
+           static_cast<unsigned>(fu.lf_global_dc_quant_f16_bits[0]),
+           static_cast<unsigned>(fu.lf_global_dc_quant_f16_bits[1]),
+           static_cast<unsigned>(fu.lf_global_dc_quant_f16_bits[2]));
+  return buf;
+}
+
+bool ParseLfDcQuantSpec(const char* s, LfDcQuantSpec* out) {
+  *out = LfDcQuantSpec();
+  if (strcmp(s, "default") == 0) return true;
+  if (strlen(s) != 12) return false;
+  out->all_default = false;
+  for (int c = 0; c < 3; ++c) {
+    uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+      const char ch = static_cast<char>(
+          tolower(static_cast<unsigned char>(s[c * 4 + k])));
+      if (ch >= '0' && ch <= '9') {
+        v = v * 16 + static_cast<uint32_t>(ch - '0');
+      } else if (ch >= 'a' && ch <= 'f') {
+        v = v * 16 + static_cast<uint32_t>(ch - 'a' + 10);
+      } else {
+        return false;
+      }
+    }
+    // Sign bit set, infinity or NaN: the decoder rejects non-positive or
+    // non-finite LF dequant.
+    if ((v & 0x8000u) != 0 || (v & 0x7c00u) == 0x7c00u || v == 0) return false;
+    out->f16[c] = static_cast<uint16_t>(v);
+  }
+  return true;
+}
+
+bool ApplySetLfDcQuant(ParsedCodestream* cs,
+                       const std::vector<LfDcQuantChange>& changes,
+                       const std::vector<size_t>* only_frames) {
+  static const char kOpt[] = "--set-lf-dc-quant";
+  const auto eligible = [&](size_t fi, bool explicit_frame) -> int {
+    const FramedUnit& fu = cs->frames[fi];
+    const uint32_t ft = fu.frame.frame_type;
+    if (ft != kFrameTypeRegular && ft != kFrameTypeSkipProgressive) {
+      if (explicit_frame) {
+        fprintf(stderr,
+                "jxltran: %s: frame %" PRIuS
+                " is not a regular / skip-progressive frame\n",
+                kOpt, fi);
+        return -1;
+      }
+      return 0;
+    }
+    if (!fu.lf_global_dc_quant_parsed) {
+      fprintf(stderr,
+              "jxltran: %s: could not locate LF channel dequantization in "
+              "frame %" PRIuS "\n",
+              kOpt, fi);
+      return -1;
+    }
+    if (fu.spline_edit || fu.toc_strip_perm_reorder ||
+        !fu.toc_body_stream_shuffle.empty() || fu.lf_global_dc_quant_edit) {
+      fprintf(stderr,
+              "jxltran: %s: cannot combine with spline edits, TOC strip / "
+              "center-first shuffle or --lf-dc-quant-mul on frame %" PRIuS "\n",
+              kOpt, fi);
+      return -1;
+    }
+    const size_t old_len = fu.lf_global_dc_quant_rel_region_old_len_bits;
+    if (old_len != 1 && old_len != 49) {
+      fprintf(stderr,
+              "jxltran: %s: unexpected LF dequant bundle length %" PRIuS
+              " bits in frame %" PRIuS "\n",
+              kOpt, old_len, fi);
+      return -1;
+    }
+    return 1;
+  };
+  const auto apply = [&](size_t fi, const LfDcQuantSpec& spec) -> bool {
+    FramedUnit& fu = cs->frames[fi];
+    if (fu.lf_global_dc_quant_all_default == spec.all_default &&
+        (spec.all_default ||
+         (fu.lf_global_dc_quant_f16_bits[0] == spec.f16[0] &&
+          fu.lf_global_dc_quant_f16_bits[1] == spec.f16[1] &&
+          fu.lf_global_dc_quant_f16_bits[2] == spec.f16[2]))) {
+      return true;
+    }
+    return SpliceLfDcQuantBundle(fu, fi, spec.all_default, spec.f16, kOpt);
+  };
+  std::vector<bool> done(cs->frames.size(), false);
+  for (const LfDcQuantChange& ch : changes) {
+    if (ch.frame_index == static_cast<size_t>(-1)) continue;
+    if (ch.frame_index >= cs->frames.size()) {
+      fprintf(stderr, "jxltran: %s: frame %" PRIuS " out of range\n", kOpt,
+              ch.frame_index);
+      return false;
+    }
+    if (done[ch.frame_index]) {
+      fprintf(stderr, "jxltran: %s: frame %" PRIuS " given twice\n", kOpt,
+              ch.frame_index);
+      return false;
+    }
+    if (eligible(ch.frame_index, true) != 1) return false;
+    if (!apply(ch.frame_index, ch.spec)) return false;
+    done[ch.frame_index] = true;
+  }
+  for (const LfDcQuantChange& ch : changes) {
+    if (ch.frame_index != static_cast<size_t>(-1)) continue;
+    for (size_t fi = 0; fi < cs->frames.size(); ++fi) {
+      if (done[fi]) continue;
+      if (only_frames != nullptr && !only_frames->empty() &&
+          !std::binary_search(only_frames->begin(), only_frames->end(), fi)) {
+        continue;
+      }
+      const int e = eligible(fi, false);
+      if (e < 0) return false;
+      if (e == 0) continue;
+      if (!apply(fi, ch.spec)) return false;
+      done[fi] = true;
+    }
+  }
   return true;
 }
 
@@ -1745,7 +1989,28 @@ static bool PackQuantizerParamsBundleByteAligned(
   int best_sqc = -1;
   size_t best_bits = 0;
   int64_t best_abs_delta = -1;
-  for (int sgs = 0; sgs < 4; ++sgs) {
+  // Canonical (first-fit, what libjxl writes) selectors win whenever they keep
+  // the byte alignment: then undoing an edit restores the original encoding.
+  int canon_sgs = 0;
+  while (canon_sgs < 3 &&
+         !U32SelectorFits(global_scale, kGlobalScaleDists[canon_sgs])) {
+    ++canon_sgs;
+  }
+  int canon_sqc = 0;
+  while (canon_sqc < 3 && !U32SelectorFits(quant_dc, kQuantDcDists[canon_sqc])) {
+    ++canon_sqc;
+  }
+  if (U32SelectorFits(global_scale, kGlobalScaleDists[canon_sgs]) &&
+      U32SelectorFits(quant_dc, kQuantDcDists[canon_sqc])) {
+    const size_t bits = U32SelectorTotalBits(kGlobalScaleDists[canon_sgs]) +
+                        U32SelectorTotalBits(kQuantDcDists[canon_sqc]);
+    if ((static_cast<int64_t>(bits) - static_cast<int64_t>(old_len_bits)) % 8 ==
+        0) {
+      best_sgs = canon_sgs;
+      best_sqc = canon_sqc;
+    }
+  }
+  for (int sgs = 0; best_sgs < 0 && sgs < 4; ++sgs) {
     if (!U32SelectorFits(global_scale, kGlobalScaleDists[sgs])) continue;
     const size_t gs_bits = U32SelectorTotalBits(kGlobalScaleDists[sgs]);
     for (int sqc = 0; sqc < 4; ++sqc) {
@@ -1820,8 +2085,10 @@ static bool PhysicalStreamIndexForLogical0Ops(const FramedUnit& fu,
   return false;
 }
 
-bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change, uint32_t global_scale,
-                        const std::vector<size_t>* only_frames) {
+bool ApplyLfGlobalScale(
+    ParsedCodestream* cs, bool change, uint32_t global_scale,
+    const std::vector<size_t>* only_frames,
+    const std::vector<std::pair<size_t, uint8_t>>* unpad_bits) {
   if (!change) return true;
 
   const auto want_frame = [&](size_t idx) -> bool {
@@ -1838,6 +2105,13 @@ bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change, uint32_t global_scale
     fu.lf_global_quantizer_new_region_bits.clear();
     fu.lf_global_quantizer_new_region_len_bits = 0;
     fu.lf_global_quantizer_tail_pad_bits = 0;
+    fu.lf_global_quantizer_tail_trim_bits = 0;
+    size_t unpad = 0;
+    if (unpad_bits != nullptr) {
+      for (const auto& pr : *unpad_bits) {
+        if (pr.first == fi) unpad = pr.second;
+      }
+    }
 
     const FrameHeader& fh = fu.frame;
     const uint32_t ft = fh.frame_type;
@@ -1870,10 +2144,10 @@ bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change, uint32_t global_scale
     if (global_scale == fu.lf_global_quantizer_global_scale) {
       continue;
     }
-    if (global_scale < 1u || global_scale > 32768u) {
+    if (global_scale < 1u || global_scale > 73728u) {
       fprintf(stderr,
               "jxltran: --lf-global-scale: value %u out of range (use "
-              "1..32768, frame %" PRIuS ")\n",
+              "1..73728, frame %" PRIuS ")\n",
               static_cast<unsigned>(global_scale), fi);
       return false;
     }
@@ -1890,8 +2164,31 @@ bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change, uint32_t global_scale
     std::vector<uint8_t> packed;
     size_t nbits = 0;
     size_t tail_pad = 0;
-    PackQuantizerParamsBundle(global_scale, fu.lf_global_quantizer_quant_dc,
-                              old_len, &packed, &nbits, &tail_pad);
+    if (unpad != 0) {
+      // Canonical encoding; the size change is absorbed by dropping |unpad|
+      // zero bits that an earlier edit appended to the chunk0 tail.
+      BitWriter bw;
+      WriteU32(bw, global_scale, U32Dist::BitsOffset(11, 1),
+               U32Dist::BitsOffset(11, 2049), U32Dist::BitsOffset(12, 4097),
+               U32Dist::BitsOffset(16, 8193));
+      WriteU32(bw, fu.lf_global_quantizer_quant_dc, U32Dist::Imm(16),
+               U32Dist::BitsOffset(5, 1), U32Dist::BitsOffset(8, 1),
+               U32Dist::BitsOffset(16, 1));
+      nbits = bw.bit_pos();
+      packed = bw.TakeBytes();
+      if ((static_cast<int64_t>(nbits) - static_cast<int64_t>(old_len) -
+           static_cast<int64_t>(unpad)) % 8 != 0) {
+        fprintf(stderr,
+                "jxltran: --lf-global-scale-unpad: %u bits do not realign the "
+                "quantizer bundle (frame %" PRIuS ")\n",
+                static_cast<unsigned>(unpad), fi);
+        return false;
+      }
+      fu.lf_global_quantizer_tail_trim_bits = static_cast<uint8_t>(unpad);
+    } else {
+      PackQuantizerParamsBundle(global_scale, fu.lf_global_quantizer_quant_dc,
+                                old_len, &packed, &nbits, &tail_pad);
+    }
     if (tail_pad > 7u) {
       fprintf(stderr,
               "jxltran: --lf-global-scale: internal tail padding error (frame %" PRIuS
@@ -1903,7 +2200,8 @@ bool ApplyLfGlobalScale(ParsedCodestream* cs, bool change, uint32_t global_scale
 
     const int64_t bit_delta = static_cast<int64_t>(nbits) -
                               static_cast<int64_t>(old_len) +
-                              static_cast<int64_t>(tail_pad);
+                              static_cast<int64_t>(tail_pad) -
+                              static_cast<int64_t>(unpad);
     const int64_t delta_bytes = bit_delta / 8;
     if (bit_delta != delta_bytes * 8) {
       fprintf(stderr,
@@ -2575,8 +2873,6 @@ bool RemapFrameBlendOverridesForKeepOrder(
     const std::vector<size_t>& frames_in_order, const size_t num_frames_before,
     std::vector<FrameBlendOverride>* overrides) {
   if (overrides == nullptr) return false;
-  std::vector<size_t> order;
-  order.reserve(frames_in_order.size());
   for (size_t idx : frames_in_order) {
     if (idx >= num_frames_before) {
       fprintf(stderr,
@@ -2585,21 +2881,10 @@ bool RemapFrameBlendOverridesForKeepOrder(
               idx, num_frames_before);
       return false;
     }
-    bool seen = false;
-    for (size_t prior : order) {
-      if (prior == idx) {
-        seen = true;
-        break;
-      }
-    }
-    if (!seen) order.push_back(idx);
   }
-  std::vector<size_t> old_to_new(num_frames_before,
-                                 std::numeric_limits<size_t>::max());
-  for (size_t j = 0; j < order.size(); ++j) {
-    old_to_new[order[j]] = j;
-  }
-  for (FrameBlendOverride& o : *overrides) {
+  // A frame kept more than once gets the override on every copy.
+  std::vector<FrameBlendOverride> remapped;
+  for (const FrameBlendOverride& o : *overrides) {
     if (o.frame_index >= num_frames_before) {
       fprintf(stderr,
               "jxltran: --set-frame-blends: frame index %" PRIuS " out of range "
@@ -2607,8 +2892,15 @@ bool RemapFrameBlendOverridesForKeepOrder(
               o.frame_index, num_frames_before);
       return false;
     }
-    const size_t ni = old_to_new[o.frame_index];
-    if (ni == std::numeric_limits<size_t>::max()) {
+    bool found = false;
+    for (size_t j = 0; j < frames_in_order.size(); ++j) {
+      if (frames_in_order[j] != o.frame_index) continue;
+      FrameBlendOverride c = o;
+      c.frame_index = j;
+      remapped.push_back(c);
+      found = true;
+    }
+    if (!found) {
       fprintf(stderr,
               "jxltran: --set-frame-blends: frame %" PRIuS " is not in the "
               "--keep-listed-frames keep list (cannot apply blend after "
@@ -2616,8 +2908,8 @@ bool RemapFrameBlendOverridesForKeepOrder(
               o.frame_index);
       return false;
     }
-    o.frame_index = ni;
   }
+  *overrides = std::move(remapped);
   return true;
 }
 
@@ -2687,6 +2979,51 @@ bool ApplySetFrameNames(
       return false;
     }
     fh.name = p.second;
+  }
+  return true;
+}
+
+bool FrameHasAdaptiveLfSmoothingFlag(const FrameHeader& fh) {
+  return (fh.frame_type == kFrameTypeRegular ||
+          fh.frame_type == kFrameTypeSkipProgressive) &&
+         fh.encoding == kFrameEncVarDCT && (fh.flags & kFlagUseLfFrame) == 0;
+}
+
+bool FrameAdaptiveLfSmoothingOn(const FrameHeader& fh) {
+  return FrameHasAdaptiveLfSmoothingFlag(fh) &&
+         (fh.flags & kFrameFlagSkipAdaptiveLfSmoothing) == 0;
+}
+
+bool ApplyAdaptiveLfSmoothing(ParsedCodestream* cs, bool on,
+                              const std::vector<size_t>* only_frames,
+                              std::vector<size_t>* changed, size_t* eligible) {
+  changed->clear();
+  *eligible = 0;
+  for (size_t i = 0; i < cs->frames.size(); ++i) {
+    if (only_frames != nullptr && !only_frames->empty() &&
+        std::find(only_frames->begin(), only_frames->end(), i) ==
+            only_frames->end()) {
+      continue;
+    }
+    FrameHeader& fh = cs->frames[i].frame;
+    if (!FrameHasAdaptiveLfSmoothingFlag(fh)) continue;
+    ++*eligible;
+    if (FrameAdaptiveLfSmoothingOn(fh) == on) continue;
+    // Allowed on purpose, to test decoders that may support it later.
+    if (on && (fh.jpeg_upsampling[0] != 0 || fh.jpeg_upsampling[1] != 0 ||
+               fh.jpeg_upsampling[2] != 0)) {
+      fprintf(stderr,
+              "jxltran: warning: --set-lf-smoothing=on: frame %" PRIuS
+              " uses chroma subsampling; current decoders (libjxl) reject "
+              "adaptive LF smoothing on a non-4:4:4 frame\n",
+              i);
+    }
+    if (on) {
+      fh.flags &= ~kFrameFlagSkipAdaptiveLfSmoothing;
+    } else {
+      fh.flags |= kFrameFlagSkipAdaptiveLfSmoothing;
+    }
+    changed->push_back(i);
   }
   return true;
 }
@@ -2972,9 +3309,165 @@ bool ApplySetFrameTypes(ParsedCodestream* cs,
   return true;
 }
 
+namespace {
+
+// Sets is_last on the last frame. A frame now followed by a different frame
+// than before (|order[i]| indexes the |n_in| input frames) gets its
+// save_as_reference re-derived so reference slots line up with the new
+// decode order (see ApplyKeepListedFrames); a frame that keeps its successor
+// keeps its slot, so encoder choices such as not saving a frame survive.
+void RecomputeKeptFrameTails(std::vector<FrameHeader*>* frames,
+                             const std::vector<size_t>& order, size_t n_in,
+                             uint32_t canvas_w, uint32_t canvas_h,
+                             bool have_animation) {
+  std::vector<FrameHeader*>& fs = *frames;
+  for (size_t i = 0; i < fs.size(); ++i) {
+    FrameHeader& fh = *fs[i];
+    if (fh.frame_type == kFrameTypeLF ||
+        fh.frame_type == kFrameTypeReferenceOnly) {
+      continue;
+    }
+    const bool last = (i + 1 == fs.size());
+    fh.is_last = last;
+    if (last) {
+      fh.save_as_reference = 0;
+      continue;
+    }
+    if (order[i] + 1 < n_in && order[i + 1] == order[i] + 1) continue;
+    const FrameHeader& nfh = *fs[i + 1];
+    uint32_t slot = fh.save_as_reference & 3u;
+    if (nfh.frame_type == kFrameTypeRegular ||
+        nfh.frame_type == kFrameTypeSkipProgressive) {
+      const bool partial_next =
+          FrameNeedsBlendingSourceField(nfh, canvas_w, canvas_h);
+      if (nfh.blending_info.mode != 0u || partial_next) {
+        slot = nfh.blending_info.source & 3u;
+      }
+    }
+    fh.save_as_reference = slot;
+    if (have_animation && fh.duration != 0 && fh.save_as_reference == 0) {
+      fh.save_as_reference = 1u;
+    }
+  }
+}
+
+constexpr size_t kNoFrame = static_cast<size_t>(-1);
+
+// What one frame reads from the reference slots: the frame (by source index,
+// or kNoFrame for an empty slot) that last filled its blending base and each
+// slot its patches use.
+struct SlotReads {
+  bool reads_base = false;
+  uint32_t base_slot = 0;
+  size_t base_from = kNoFrame;
+  uint32_t patch_mask = 0;
+  std::array<size_t, kNumReferenceSlots> patch_from{};
+};
+
+// |ids[i]| names frame i (its source index). Simulates which frame fills
+// which reference slot, in decode order.
+std::vector<SlotReads> CollectSlotReads(const std::vector<FramedUnit>& frames,
+                                        const std::vector<size_t>& ids,
+                                        uint32_t canvas_w, uint32_t canvas_h) {
+  std::array<size_t, kNumReferenceSlots> slot_frame;
+  slot_frame.fill(kNoFrame);
+  std::vector<SlotReads> out(frames.size());
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const FrameHeader& fh = frames[i].frame;
+    if (fh.frame_type == kFrameTypeLF) continue;
+    SlotReads& r = out[i];
+    if (fh.frame_type != kFrameTypeReferenceOnly) {
+      const bool full = FrameCoversCanvas(fh, canvas_w, canvas_h);
+      r.reads_base = !(fh.blending_info.mode == 0 && full);
+      r.base_slot = fh.blending_info.source & 3u;
+      r.base_from = slot_frame[r.base_slot];
+    }
+    r.patch_mask = frames[i].lf_global_patch_ref_slot_mask;
+    r.patch_from.fill(kNoFrame);
+    for (size_t s = 0; s < kNumReferenceSlots; ++s) {
+      if (r.patch_mask & (1u << s)) r.patch_from[s] = slot_frame[s];
+    }
+    const bool can_save = !fh.is_last &&
+                          (fh.duration == 0 || fh.save_as_reference != 0);
+    if (can_save) slot_frame[fh.save_as_reference & 3u] = ids[i];
+  }
+  return out;
+}
+
+std::string SourceFrameName(size_t id) {
+  if (id == kNoFrame) return "nothing (empty slot)";
+  char b[48];
+  snprintf(b, sizeof(b), "input frame %" PRIuS, id);
+  return b;
+}
+
+// Warns about kept frames that now read a reference slot filled by a
+// different frame than in the input, where that changes the decoded image
+// beyond the intended restacking: an empty base that is now filled (or the
+// reverse), a partial / additive / multiplicative frame (a delta over the
+// previous frame), or patches.
+void WarnChangedSlotReads(const std::vector<FramedUnit>& src,
+                          const std::vector<FramedUnit>& out,
+                          const std::vector<size_t>& order, uint32_t canvas_w,
+                          uint32_t canvas_h) {
+  std::vector<size_t> src_ids(src.size());
+  for (size_t i = 0; i < src.size(); ++i) src_ids[i] = i;
+  const std::vector<SlotReads> before =
+      CollectSlotReads(src, src_ids, canvas_w, canvas_h);
+  const std::vector<SlotReads> after =
+      CollectSlotReads(out, order, canvas_w, canvas_h);
+  size_t warned = 0;
+  constexpr size_t kMaxWarnings = 8;
+  auto warn = [&](size_t j, const char* what, uint32_t slot, size_t was,
+                  size_t now) {
+    if (++warned > kMaxWarnings) return;
+    fprintf(stderr,
+            "jxltran: warning: --keep-frames: output frame %" PRIuS
+            " (input frame %" PRIuS ") %s reference slot %u, which now holds "
+            "%s instead of %s; it may decode differently\n",
+            j, order[j], what, static_cast<unsigned>(slot),
+            SourceFrameName(now).c_str(),
+            SourceFrameName(was).c_str());
+  };
+  for (size_t j = 0; j < out.size(); ++j) {
+    const SlotReads& a = after[j];
+    const SlotReads& b = before[order[j]];
+    const FrameHeader& fh = out[j].frame;
+    if (a.reads_base && a.base_from != b.base_from) {
+      const uint32_t mode = fh.blending_info.mode;
+      const bool layer_blend = (mode == 2u || mode == 3u) &&
+                               a.base_from != kNoFrame &&
+                               b.base_from != kNoFrame;
+      if (!layer_blend) {
+        const bool full = FrameCoversCanvas(fh, canvas_w, canvas_h);
+        const char* what = (mode == 0u && !full)
+                               ? "is a partial update over"
+                               : (mode == 1u || mode == 4u)
+                                     ? "adds to / multiplies"
+                                     : "blends over";
+        warn(j, what, a.base_slot, b.base_from, a.base_from);
+      }
+    }
+    for (uint32_t s = 0; s < kNumReferenceSlots; ++s) {
+      if ((a.patch_mask & (1u << s)) && a.patch_from[s] != b.patch_from[s]) {
+        warn(j, "takes patches from", s, b.patch_from[s], a.patch_from[s]);
+      }
+    }
+  }
+  if (warned > kMaxWarnings) {
+    fprintf(stderr,
+            "jxltran: warning: --keep-frames: %" PRIuS
+            " more frames read changed reference slots\n",
+            warned - kMaxWarnings);
+  }
+}
+
+}  // namespace
+
 bool ApplyKeepListedFrames(ParsedCodestream* cs,
                            const std::vector<size_t>& frames_in_order,
-                           bool* out_changed, KeepReorderUndoSpec* undo_out) {
+                           bool* out_changed, KeepReorderUndoSpec* undo_out,
+                           bool warn_dependencies) {
   if (undo_out) undo_out->clear();
   if (out_changed) *out_changed = false;
   if (frames_in_order.empty()) {
@@ -2984,9 +3477,8 @@ bool ApplyKeepListedFrames(ParsedCodestream* cs,
     return false;
   }
   const size_t n_src_frames = cs->frames.size();
-  std::vector<size_t> order;
-  order.reserve(frames_in_order.size());
-  for (size_t idx : frames_in_order) {
+  const std::vector<size_t>& order = frames_in_order;
+  for (size_t idx : order) {
     if (idx >= n_src_frames) {
       fprintf(stderr,
               "jxltran: --frames/--keep-frames: index %" PRIuS " out of range "
@@ -2995,14 +3487,6 @@ bool ApplyKeepListedFrames(ParsedCodestream* cs,
               idx, n_src_frames);
       return false;
     }
-    bool seen = false;
-    for (size_t prior : order) {
-      if (prior == idx) {
-        seen = true;
-        break;
-      }
-    }
-    if (!seen) order.push_back(idx);
   }
 
   bool identity_ordered = order.size() == n_src_frames;
@@ -3015,47 +3499,22 @@ bool ApplyKeepListedFrames(ParsedCodestream* cs,
     }
   }
 
-  std::vector<std::pair<bool, uint32_t>> tail_before;
-  tail_before.reserve(n_src_frames);
-  for (const FramedUnit& fu : cs->frames) {
-    const FrameHeader& fh = fu.frame;
-    if (fh.frame_type == kFrameTypeLF ||
-        fh.frame_type == kFrameTypeReferenceOnly) {
-      tail_before.emplace_back(false, 0);
-    } else {
-      tail_before.emplace_back(fh.is_last, fh.save_as_reference);
-    }
+  // Undo keeps the first occurrence of each source frame, so it needs every
+  // source frame to be present.
+  std::vector<size_t> first_pos(n_src_frames, kNoFrame);
+  for (size_t j = 0; j < order.size(); ++j) {
+    if (first_pos[order[j]] == kNoFrame) first_pos[order[j]] = j;
   }
-
-  if (undo_out && order.size() == n_src_frames) {
-    std::vector<uint8_t> seen(n_src_frames, 0);
-    bool bijective = true;
-    for (size_t idx : order) {
-      if (idx >= n_src_frames || seen[idx]) {
-        bijective = false;
-        break;
-      }
-      seen[idx] = 1;
-    }
-    if (bijective) {
-      for (size_t i = 0; i < n_src_frames; ++i) {
-        if (!seen[i]) {
-          bijective = false;
-          break;
-        }
-      }
-    }
-    if (bijective) {
-      undo_out->forward_order = order;
-      undo_out->tail_before = tail_before;
-    }
+  bool all_kept = true;
+  for (size_t p : first_pos) {
+    if (p == kNoFrame) all_kept = false;
   }
 
   std::vector<FramedUnit> src = std::move(cs->frames);
   std::vector<FramedUnit> out;
   out.reserve(order.size());
   for (size_t idx : order) {
-    out.push_back(std::move(src[idx]));
+    out.push_back(src[idx]);
   }
   cs->frames = std::move(out);
 
@@ -3070,91 +3529,57 @@ bool ApplyKeepListedFrames(ParsedCodestream* cs,
 
   const uint32_t canvas_w = cs->image.size.width;
   const uint32_t canvas_h = cs->image.size.height;
+  const bool have_animation = cs->image.metadata.have_animation;
 
-  for (size_t i = 0; i < cs->frames.size(); ++i) {
-    FrameHeader& fh = cs->frames[i].frame;
-    if (fh.frame_type == kFrameTypeLF ||
-        fh.frame_type == kFrameTypeReferenceOnly) {
-      continue;
+  {
+    std::vector<FrameHeader*> hs;
+    for (FramedUnit& fu : cs->frames) hs.push_back(&fu.frame);
+    RecomputeKeptFrameTails(&hs, order, n_src_frames, canvas_w, canvas_h,
+                            have_animation);
+  }
+
+  if (warn_dependencies && !identity_ordered) {
+    WarnChangedSlotReads(src, cs->frames, order, canvas_w, canvas_h);
+  }
+
+  auto tail_differs = [](const FrameHeader& x, const FrameHeader& y) {
+    if (x.frame_type == kFrameTypeLF ||
+        x.frame_type == kFrameTypeReferenceOnly) {
+      return false;
     }
-    const bool last = (i + 1 == cs->frames.size());
-    fh.is_last = last;
-    if (last) {
-      fh.save_as_reference = 0;
-      continue;
+    return x.is_last != y.is_last ||
+           (!x.is_last && x.save_as_reference != y.save_as_reference);
+  };
+
+  if (undo_out && all_kept) {
+    undo_out->forward_order = order;
+    undo_out->headers_before.reserve(n_src_frames);
+    for (const FramedUnit& fu : src) {
+      undo_out->headers_before.push_back(fu.frame);
     }
-    const FrameHeader& nfh = cs->frames[i + 1].frame;
-    uint32_t slot = fh.save_as_reference & 3u;
-    if (nfh.frame_type == kFrameTypeRegular ||
-        nfh.frame_type == kFrameTypeSkipProgressive) {
-      const bool partial_next =
-          FrameNeedsBlendingSourceField(nfh, canvas_w, canvas_h);
-      if (nfh.blending_info.mode != 0u || partial_next) {
-        slot = nfh.blending_info.source & 3u;
-      }
+    // Run the undo's own reorder on the new headers to see which tails it
+    // would not restore.
+    std::vector<FrameHeader> sim;
+    sim.reserve(n_src_frames);
+    for (size_t i = 0; i < n_src_frames; ++i) {
+      sim.push_back(cs->frames[first_pos[i]].frame);
     }
-    fh.save_as_reference = slot;
-    if (cs->image.metadata.have_animation && fh.duration != 0 &&
-        fh.save_as_reference == 0) {
-      fh.save_as_reference = 1u;
+    std::vector<FrameHeader*> hs;
+    for (FrameHeader& fh : sim) hs.push_back(&fh);
+    RecomputeKeptFrameTails(&hs, first_pos, order.size(), canvas_w, canvas_h,
+                            have_animation);
+    undo_out->tail_fix.assign(n_src_frames, 0);
+    for (size_t i = 0; i < n_src_frames; ++i) {
+      if (tail_differs(src[i].frame, sim[i])) undo_out->tail_fix[i] = 1;
     }
   }
 
   if (out_changed) {
-    if (!identity_ordered) {
-      *out_changed = true;
-    } else {
-      bool diff = false;
-      for (size_t j = 0; j < cs->frames.size(); ++j) {
-        const FrameHeader& fh = cs->frames[j].frame;
-        if (fh.frame_type == kFrameTypeLF ||
-            fh.frame_type == kFrameTypeReferenceOnly) {
-          continue;
-        }
-        const size_t src_i = order[j];
-        if (src_i >= tail_before.size()) {
-          diff = true;
-          break;
-        }
-        if (fh.is_last != tail_before[src_i].first ||
-            fh.save_as_reference != tail_before[src_i].second) {
-          diff = true;
-          break;
-        }
-      }
-      *out_changed = diff;
+    bool diff = !identity_ordered;
+    for (size_t j = 0; !diff && j < cs->frames.size(); ++j) {
+      diff = tail_differs(src[order[j]].frame, cs->frames[j].frame);
     }
-  }
-  return true;
-}
-
-bool ApplyKeepListedFramesReorderInverse(ParsedCodestream* cs,
-                                         const KeepReorderUndoSpec& undo) {
-  if (undo.forward_order.empty()) return true;
-  const size_t n = cs->frames.size();
-  if (undo.forward_order.size() != n || undo.tail_before.size() != n) {
-    return false;
-  }
-  std::vector<size_t> inv(n, n);
-  for (size_t j = 0; j < n; ++j) {
-    const size_t src = undo.forward_order[j];
-    if (src >= n || inv[src] != n) return false;
-    inv[src] = j;
-  }
-  for (size_t i = 0; i < n; ++i) {
-    if (inv[i] == n) return false;
-  }
-  std::vector<FramedUnit> src = std::move(cs->frames);
-  std::vector<FramedUnit> out;
-  out.reserve(n);
-  for (size_t orig_i = 0; orig_i < n; ++orig_i) {
-    out.push_back(std::move(src[inv[orig_i]]));
-  }
-  cs->frames = std::move(out);
-  for (size_t i = 0; i < n; ++i) {
-    FrameHeader& fh = cs->frames[i].frame;
-    fh.is_last = undo.tail_before[i].first;
-    fh.save_as_reference = undo.tail_before[i].second;
+    *out_changed = diff;
   }
   return true;
 }

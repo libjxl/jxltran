@@ -44,6 +44,8 @@ static constexpr uint64_t kFlagUseLfFrame = 32;
 static constexpr uint64_t kFrameFlagNoise = 1;
 static constexpr uint64_t kFrameFlagPatches = 2;
 static constexpr uint64_t kFrameFlagSplines = 16;
+// libjxl kSkipAdaptiveDCSmoothing (implied by kFlagUseLfFrame).
+static constexpr uint64_t kFrameFlagSkipAdaptiveLfSmoothing = 128;
 
 // ── Sub-structs
 // ───────────────────────────────────────────────────────────────

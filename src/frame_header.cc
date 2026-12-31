@@ -334,7 +334,8 @@ static bool FrameHeaderEqualsMaterializedDefault(
     uint32_t canvas_h) {
   FrameHeader r;
   MaterializeAllDefaultFrameHeader(&r, meta, canvas_w, canvas_h);
-  if (fh.rf_reencode != r.rf_reencode) return false;
+  // A re-encoded loop filter that is all_default again (e.g. restored by
+  // --set-loop-filter=default) still packs, as libjxl would write it.
   if (fh.restoration.all_default != r.restoration.all_default) return false;
   if (fh.frame_extensions_mask != r.frame_extensions_mask) return false;
   if (fh.frame_type != r.frame_type) return false;
@@ -804,6 +805,13 @@ bool WriteFrameHeaderFromHaveCrop(BitWriter& bw, const FrameHeader& fh,
       TraceWriteField(q, "write.frame_tail.frame_header_extensions_verbatim",
                       "span_bits=%" PRIuS "",
                       fh.rf_ext_end_bit - fh.frame_extensions_start_bit);
+    } else {
+      // Packed source header: no extensions range to copy, but the field is
+      // still required after the loop filter.
+      const size_t q = bw.bit_pos();
+      WriteU64(bw, fh.frame_extensions_mask);
+      TraceWriteField(q, "write.frame_tail.frame_extensions_mask",
+                      "mask=0x%" PRIx64 "", fh.frame_extensions_mask);
     }
   } else if (original_data != nullptr && fh.rf_start_bit != fh.rf_ext_end_bit) {
     const size_t p = bw.bit_pos();
@@ -1068,6 +1076,7 @@ bool ReadFrameTOC(BitReader& br, const FrameHeader& fh,
       } else {
         fu->toc_perm.clear();
       }
+      fu->toc_perm_parsed = fu->toc_perm;
       fu->toc_bit_length = toc_bits;
     }
   }

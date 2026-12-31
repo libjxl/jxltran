@@ -9,6 +9,8 @@
 #ifndef TOOLS_JXLTRAN_OPSIN_ADJUST_H_
 #define TOOLS_JXLTRAN_OPSIN_ADJUST_H_
 
+#include <string>
+
 #include "codestream.h"
 
 namespace jxltran {
@@ -57,6 +59,13 @@ void ComputeOpsinBiasUndoToImplicitDefault(const ImageMetadata& meta,
                                            const bool set[3], float undo_delta[3]);
 void ComputeQuantBiasUndoToImplicitDefault(const ImageMetadata& meta,
                                            const bool set[4], float undo_delta[4]);
+
+// Exact opsin signalling for --set-opsin (used by undo commands): "default"
+// (default_m), "implicit" (custom transform data, all_default opsin bundle) or
+// 64 hex digits = the 16 explicit F16 values (inv_mat[9], opsin_biases[3],
+// quant_biases[4]).
+std::string OpsinSpecOf(const ImageMetadata& meta);
+bool ApplySetOpsin(ParsedCodestream* cs, const std::string& spec);
 
 }  // namespace jxltran
 

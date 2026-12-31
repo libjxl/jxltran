@@ -143,6 +143,19 @@ bool DecompressBrobBoxes(std::vector<JxlBox>* boxes);
 // Uses maximum brotli quality. Returns false if any compression fails.
 bool CompressMetadataBoxes(std::vector<JxlBox>* boxes,
                            const std::vector<std::array<char, 4>>& types);
+
+// Decompresses one Brotli stream.
+bool BrotliDecompressBuffer(const uint8_t* in, size_t in_size,
+                            std::vector<uint8_t>* out);
+
+// Compresses |new_plain| with the encoder settings that turn |orig_plain| into
+// exactly |orig_comp| (as libjxl / cjxl wrote it), so that equal content gives
+// equal bytes. |*settings_matched| is false when no tried setting reproduces
+// |orig_comp|; the output then uses cjxl's default (quality 9).
+bool BrotliRecompressLike(const std::vector<uint8_t>& orig_plain,
+                          const uint8_t* orig_comp, size_t orig_comp_size,
+                          const std::vector<uint8_t>& new_plain,
+                          std::vector<uint8_t>* out, bool* settings_matched);
 #endif
 
 }  // namespace jxltran

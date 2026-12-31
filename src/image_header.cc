@@ -677,6 +677,22 @@ bool ReadImageHeader(BitReader& br, ImageHeader* hdr) {
   return br.ok();
 }
 
+bool ImageMetadataBitsEqual(const ImageMetadata& a, const ImageMetadata& b) {
+  BitWriter wa;
+  BitWriter wb;
+  WriteImageMetadata(wa, a);
+  WriteImageMetadata(wb, b);
+  return wa.bit_pos() == wb.bit_pos() && wa.TakeBytes() == wb.TakeBytes();
+}
+
+bool ImageMetadataEqualsAllDefault(const ImageMetadata& m) {
+  ImageMetadata expanded = m;
+  expanded.all_default = false;
+  ImageMetadata def;
+  def.all_default = false;
+  return ImageMetadataBitsEqual(expanded, def);
+}
+
 void WriteImageHeader(BitWriter& bw, const ImageHeader& hdr,
                       const uint8_t* original_data) {
   {

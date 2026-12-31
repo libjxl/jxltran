@@ -468,6 +468,70 @@ bool CompressMetadataBoxes(std::vector<JxlBox>* boxes,
   return true;
 }
 
+bool BrotliDecompressBuffer(const uint8_t* in, size_t in_size,
+                            std::vector<uint8_t>* out) {
+  return BrotliDecompress(in, in_size, out);
+}
+
+namespace {
+
+// Streaming compression as libjxl's encoder does it (quality, optional size
+// hint, default window).
+bool BrotliCompressStream(const std::vector<uint8_t>& in, int quality,
+                          bool size_hint, std::vector<uint8_t>* out) {
+  BrotliEncoderState* enc =
+      BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+  if (!enc) return false;
+  BrotliEncoderSetParameter(enc, BROTLI_PARAM_QUALITY,
+                            static_cast<uint32_t>(quality));
+  if (size_hint) {
+    BrotliEncoderSetParameter(enc, BROTLI_PARAM_SIZE_HINT,
+                              static_cast<uint32_t>(in.size()));
+  }
+  out->clear();
+  size_t avail_in = in.size();
+  const uint8_t* next_in = in.data();
+  uint8_t buf[4096];
+  bool ok = true;
+  for (;;) {
+    size_t avail_out = sizeof(buf);
+    uint8_t* next_out = buf;
+    if (!BrotliEncoderCompressStream(enc, BROTLI_OPERATION_FINISH, &avail_in,
+                                     &next_in, &avail_out, &next_out,
+                                     nullptr)) {
+      ok = false;
+      break;
+    }
+    out->insert(out->end(), buf, next_out);
+    if (BrotliEncoderIsFinished(enc)) break;
+  }
+  BrotliEncoderDestroyInstance(enc);
+  return ok;
+}
+
+}  // namespace
+
+bool BrotliRecompressLike(const std::vector<uint8_t>& orig_plain,
+                          const uint8_t* orig_comp, size_t orig_comp_size,
+                          const std::vector<uint8_t>& new_plain,
+                          std::vector<uint8_t>* out, bool* settings_matched) {
+  *settings_matched = false;
+  // cjxl's default brotli_effort (9) first, then libjxl's (4), then the rest.
+  static const int kQualities[] = {9, 4, 11, 10, 8, 7, 6, 5, 3, 2, 1, 0};
+  std::vector<uint8_t> trial;
+  for (int q : kQualities) {
+    for (int hint = 1; hint >= 0; --hint) {
+      if (!BrotliCompressStream(orig_plain, q, hint != 0, &trial)) continue;
+      if (trial.size() == orig_comp_size &&
+          memcmp(trial.data(), orig_comp, orig_comp_size) == 0) {
+        *settings_matched = true;
+        return BrotliCompressStream(new_plain, q, hint != 0, out);
+      }
+    }
+  }
+  return BrotliCompressStream(new_plain, 9, true, out);
+}
+
 bool ExtractMetadataPayloadToBuffer(const std::vector<JxlBox>& boxes,
                                     const char want_type[4],
                                     std::vector<uint8_t>* payload) {

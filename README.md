@@ -34,6 +34,17 @@ To disable the optional Brotli probe:
 cmake -S . -B build -DJXLTRAN_ENABLE_BROTLI=OFF
 ```
 
+### Web demo
+
+With `emcc` (Emscripten) on `PATH`, the build also regenerates `web-demo/jxltran.js` (or run `web-demo/build.sh` directly). Brotli is compiled into the wasm from source when one is given, e.g. libjxl's copy:
+
+```bash
+cmake -S . -B build -DJXLTRAN_BROTLI_SRC=/path/to/libjxl/third_party/brotli
+# or: BROTLI_SRC=/path/to/brotli web-demo/build.sh
+```
+
+Without it the wasm has no `brob` support (e.g. orientation changes on recompressed JPEGs cannot update Brotli-compressed Exif).
+
 ## Usage
 
 Synopsis:
@@ -86,8 +97,8 @@ Fields in the **image header** (and related metadata-only canvas changes): orien
 
 | Option | Argument | What it does |
 |--------|----------|----------------|
-| `--set-orientation` | `1`–`8`, `90`, `180`, `270` | Set Exif-style orientation (absolute). `90` / `180` / `270` are clockwise degrees (same as tags `6` / `3` / `8`). |
-| `--set-orientation-relative` | `1`–`8`, `90`, `180`, `270` | Compose this transform *after* the file’s current orientation. Mutually exclusive with **`--set-orientation`**. |
+| `--set-orientation` | `1`–`8`, `90`, `180`, `270` | Set Exif-style orientation (absolute). `90` / `180` / `270` are clockwise degrees (same as tags `6` / `3` / `8`). On a recompressed JPEG (with a `jbrd` box), the Exif orientation tag is set to the same value, so the JPEG that decoders reconstruct is rotated as well: only the tag's value changes, or, if the Exif had no orientation tag, a copy of IFD0 with the tag is appended (the `jbrd` marker length is updated; the undo removes it again). Brotli-compressed (`brob`) Exif needs a build with brotli; it is recompressed with the settings that reproduce the input box. Without an Exif marker in `jbrd`, jxltran warns that the reconstructed JPEG keeps orientation 1. `--info` prints the Exif box's tag as `exif_box_orientation:`. |
+| `--set-orientation-relative` | `1`–`8`, `90`, `180`, `270` | Compose this transform *after* the file’s current orientation (Exif kept in sync as above). Mutually exclusive with **`--set-orientation`**. |
 | `--set-bits-per-sample` | `1`–`32` | Set image-header `bits_per_sample`. For XYB-encoded images this is mainly a decoder output-precision hint; for non-XYB images it is part of the coded representation. |
 | `--set-main-float` | `0` or `1` | Set image-header `float_sample` for the main channel (`0` = integer, `1` = float). |
 | `--set-main-exp` | `2`–`8` | Exponent bits for float main samples (meaningful with `--set-main-float=1` or when the file is already float). |
@@ -98,7 +109,8 @@ Fields in the **image header** (and related metadata-only canvas changes): orien
 | `--opsin-temperature` | `T` | XYB only: warmth (−100..+100). |
 | `--opsin-tint` | `T` | XYB only: green vs magenta (−100..+100). |
 | `--opsin-hue` | `T` | XYB only: Rec. 709 luma–axis hue (HSL-like); −100..100 → −90°..+90°. |
-| `--crop` | `WxH` or `WxH+X+Y` | Metadata-only canvas resize/crop; **coordinates are display space** (after orientation, like `djxl`). Extending past the current canvas adds implicit padding. |
+| `--set-opsin` | `SPEC` | XYB only: set the inverse opsin bundle exactly: `default`, `implicit` (custom transform data, default opsin values) or 64 hex digits (16 F16 values: matrix, opsin biases, quant biases). Undo commands of the **`--opsin-*`** options use this. |
+| `--crop` | `WxH` or `WxH+X+Y` | Metadata-only canvas resize/crop; **coordinates are display space** (after orientation, like `djxl`). Extending past the current canvas adds implicit padding. Refused for files with LF frames (progressive DC), whose size cannot be cropped. On a recompressed JPEG, jxltran warns that decoders still reconstruct the uncropped original JPEG (`--strip=jbrd` drops it). |
 
 ### Codestream layout: frames and TOC order
 
@@ -107,8 +119,8 @@ Choose **which codestream frames** are kept and in **which order**, optionally *
 | Option | Argument | What it does |
 |--------|----------|----------------|
 | `--frames` | `N[,N…]` | Limit subsequent frame-level edits to listed codestream indices (`0`-based; see **`--info`**). With **`--keep-listed-frames`** and no **`--keep-frames`**, legacy: same list selects frames to keep. |
-| `--keep-frames` | `N[,N…]` | With **`--keep-listed-frames`**: explicit keep list and output order (deduplicated). |
-| `--keep-listed-frames` | — | Rewrite codestream to only the frames in **`--keep-frames`** (or **`--frames`** if **`--keep-frames`** omitted); verbatim compressed data; needs `OUTPUT`. |
+| `--keep-frames` | `N[,N…]` | With **`--keep-listed-frames`**: explicit keep list and output order. An index may repeat to copy the frame (e.g. `0,1,2,1` for ping-pong). |
+| `--keep-listed-frames` | — | Rewrite codestream to only the frames in **`--keep-frames`** (or **`--frames`** if **`--keep-frames`** omitted); verbatim compressed data; needs `OUTPUT`. Warns when a kept frame now blends over, updates or takes patches from a different frame than before (e.g. reversing an animation whose frames only store what changed); restacking alpha-blended layers is not warned about. |
 | `--append-jxl` | `FILE` | After `INPUT`, append frames from another codestream; needs `OUTPUT` and header compatibility. |
 | `--append-jxl-skip-compat-check` | — | With **`--append-jxl`**: skip compatibility check (unsafe). |
 | `--append-dummy-tail` | — | Append a fixed minimal terminal frame after `INPUT` (alternative to **`--append-jxl`**); needs `OUTPUT`. |
@@ -130,10 +142,20 @@ Edits to **per-frame** codestream fields: blend parameters, animation tick durat
 | `--gab-sharpen` | `A` | Reversible Gaborish sharpen; mutually exclusive with other **`--gab-*`**. |
 | `--gab-weights` | `x1,x2,y1,y2,b1,b2` | Six explicit Gaborish weights; mutually exclusive with other **`--gab-*`**. |
 | `--set-epf-iters` | `N` | Edge-preserving filter iteration count (`0`–`3`). |
+| `--set-lf-smoothing` | `on` \| `off` | Adaptive LF smoothing flag (`kSkipAdaptiveDCSmoothing`) in VarDCT frames. `on` is allowed but warns for chroma-subsampled frames (libjxl rejects them) and for files keeping `jbrd` (libjxl reconstructs a different JPEG); these outputs are useful for testing decoders. Reported per frame by `--info` as `lf_smoothing:`. |
 | `--set-epf-amplitude-scale` | `F` | Scale overall EPF strength. |
 | `--set-epf-uniformity` | `U` | VarDCT: mix default EPF sharpness ramp toward uniform (`0`..`1`). |
+| `--set-loop-filter` | `SPEC` \| `FRAME:SPEC[,…]` | Replace the whole loop filter bundle (Gaborish + EPF): `default` is the 1-bit all-default form, anything else is the hex of a serialized bundle. This is how undo commands restore **`--gab-*`** / **`--set-epf-*`** edits exactly. |
+| `--lf-dc-quant-mul` | `X,Y,B` | Multiply the three LF (DC) dequantization factors in LF-global. |
+| `--set-lf-dc-quant` | `SPEC` \| `FRAME:SPEC[,…]` | Set the LF dequantization bundle exactly: `default` (1-bit implicit form) or 12 hex digits (three F16 values). Undo commands of **`--lf-dc-quant-mul`** use this. |
+| `--lf-global-scale` | `N` | VarDCT: set the quantizer `global_scale` (`1`..`73728`; libjxl encodes at most 32768, recompressed JPEGs use 65536). |
+| `--lf-global-scale-unpad` | `FRAME:BITS[,…]` | With **`--lf-global-scale`**: remove the zero bits an earlier edit appended to LF-global instead of padding again (emitted by undo commands). |
 | `--set-photon-noise-iso` | `ISO` | Rewrite synthetic photon-noise LUT from an ISO-like model (`0` clears). |
 | `--set-splines-from` | `FILE` | Replace or insert LF-global splines from text (`FILE`); see restrictions in **`--help`**. |
+
+### Undo
+
+Every run that writes a file prints `reversible_undo:` with a jxltran command that turns the output back into the input, when the edits are supported. With **`--check_reversible`**, jxltran runs exactly that command and prints `reversible_check: ok` only if it gives back the original codestream byte for byte, and the same metadata boxes (Exif, `jbrd`, …; compared after Brotli decompression; `reversible_note:` flags a file that is not byte-identical anyway); `not_reversible` means no undo command exists for this combination, and `mismatch` is a bug. With the default `--container=keep` / `--jxlp=keep` the box layout is kept too, so the undo also gives back the original file. A frame reorder is undoable when every frame is kept at least once (repeated frames are dropped again).
 
 ### Verbosity
 

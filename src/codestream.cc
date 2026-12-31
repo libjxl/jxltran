@@ -163,17 +163,24 @@ static bool SpliceLfDcQuantRegion(const std::vector<uint8_t>& chunk,
                                   const std::vector<uint8_t>& new_bits,
                                   size_t new_len_bits,
                                   size_t append_tail_zero_bits,
-                                  std::vector<uint8_t>* out) {
+                                  std::vector<uint8_t>* out,
+                                  size_t remove_tail_zero_bits = 0) {
   const size_t chunk_bits = chunk.size() * 8;
-  if (rel_start + old_len_bits > chunk_bits) return false;
+  if (rel_start + old_len_bits + remove_tail_zero_bits > chunk_bits) {
+    return false;
+  }
   if (new_len_bits > new_bits.size() * 8u) return false;
+  for (size_t z = chunk_bits - remove_tail_zero_bits; z < chunk_bits; ++z) {
+    if ((chunk[z >> 3] >> (z & 7)) & 1) return false;
+  }
   BitWriter bw;
   bw.AppendBitsRange(chunk.data(), 0, rel_start);
   for (size_t i = 0; i < new_len_bits; ++i) {
     bw.WriteBits(1, (new_bits[i >> 3] >> (i & 7)) & 1);
   }
   bw.AppendBitsRange(chunk.data(), rel_start + old_len_bits,
-                     chunk_bits - rel_start - old_len_bits);
+                     chunk_bits - rel_start - old_len_bits -
+                         remove_tail_zero_bits);
   for (size_t z = 0; z < append_tail_zero_bits; ++z) {
     bw.WriteBits(1, 0);
   }
@@ -318,7 +325,8 @@ static bool BuildLfChunk0PhotonDcBody(const FramedUnit& fu, const uint8_t* orig,
             c0, q_rel, fu.lf_global_quantizer_rel_region_old_len_bits,
             fu.lf_global_quantizer_new_region_bits,
             fu.lf_global_quantizer_new_region_len_bits,
-            fu.lf_global_quantizer_tail_pad_bits, &patched3)) {
+            fu.lf_global_quantizer_tail_pad_bits, &patched3,
+            fu.lf_global_quantizer_tail_trim_bits)) {
       fprintf(stderr,
               "jxltran: LF global scale: splice in LF-global chunk0 failed\n");
       return false;
@@ -952,6 +960,16 @@ bool WriteCodestream(const ParsedCodestream& cs, const uint8_t* original,
                   "changed)\n");
           return false;
         }
+      } else if (fu.toc_bits_before_sizes > 1 && toc_phase == phase_in &&
+                 fu.toc_bits_before_sizes <= fu.toc_bit_length &&
+                 fu.toc_perm == fu.toc_perm_parsed &&
+                 fu.toc_decoded_sizes.size() == fu.toc_perm.size()) {
+        // Unchanged permutation, only section sizes differ: keep the
+        // encoder's permutation bits (and their byte padding) verbatim, since
+        // re-encoding its entropy stream need not reproduce the same bytes.
+        bw.AppendBitsRange(original, frame_bit_base + toc_rel,
+                           fu.toc_bits_before_sizes);
+        if (!WriteTocSizeList(bw, fu.toc_decoded_sizes)) return false;
       } else {
         if (!WriteDecodedTocFromFuLogicalAtStreamPerm(
                 bw, toc_phase, fu.toc_perm, fu.toc_decoded_sizes)) {

@@ -41,6 +41,8 @@ class UndoRecorder {
 
   bool box_pipeline_reversible() const { return box_pipeline_ok_; }
   bool codestream_undo_supported() const { return codestream_ok_; }
+  // False when the run changed nothing in the codestream.
+  bool has_any_step() const { return has_any_step_; }
   const char* block_reason() const { return block_reason_; }
 
   // --- Capture helpers (call from jxltran transform in forward order) ---
@@ -60,20 +62,16 @@ class UndoRecorder {
   void NoteCropApplied(uint32_t old_canvas_w, uint32_t old_canvas_h,
                        int32_t storage_dx, int32_t storage_dy,
                        uint32_t new_canvas_w, uint32_t new_canvas_h);
-  void NoteGabBlur(float amount);
-  void NoteGabSharpen(float amount);
-  void NoteEpfAmplitudeScale(float factor);
-  void CaptureRestorationBeforeEpfOps(const ParsedCodestream& cs,
-                                      const std::vector<size_t>* only_frames);
-  // |mask|: bit 1 = --set-epf-iters, 2 = --set-epf-amplitude-scale, 4 =
-  // --set-epf-uniformity (used for undo argv; verify always restores snapshots).
-  void FinalizeEpfRestorationUndo(uint32_t mask);
-  void NoteOpsinAdjust(bool exp, bool temp, bool tint, bool hue, float ev,
-                       float temperature, float tint_v, float hue_v);
-  void NoteOpsinBiasAdjust(bool sx, bool sy, bool sb, float vx, float vy,
-                           float vb);
-  void NoteOpsinQuantBiasAdjust(bool s0, bool s1, bool s2, bool s3, float v0,
-                                float v1, float v2, float v3);
+  // Snapshot every frame's loop filter bundle before --gab-*, --set-epf-* or
+  // --set-loop-filter; Finalize then records an exact --set-loop-filter undo
+  // for the frames whose bundle changed.
+  void CaptureLoopFilterBefore(const ParsedCodestream& cs);
+  void FinalizeLoopFilterUndo(const ParsedCodestream& cs);
+  // Call after all LF dequant edits: keeps only frames whose bundle changed.
+  void FinalizeLfDcQuantUndo(const ParsedCodestream& cs);
+  // Opsin bundle (OpsinSpecOf) before / after the opsin edits of this run;
+  // the undo restores |before| exactly with --set-opsin.
+  void NoteOpsinRestore(const std::string& before, const std::string& after);
 
   // |orient_before_header| is the EXIF tag before --set-orientation in this
   // run (same basis as --crop / --set-frame-region).
@@ -82,6 +80,10 @@ class UndoRecorder {
                                     uint32_t orient_before_header);
   void NoteFrameNameBeforeChange(const ParsedCodestream& parsed,
                                  size_t frame_index);
+  // |changed| = frames ApplyAdaptiveLfSmoothing flipped to |on|; |eligible| =
+  // frames in scope that carry the flag.
+  void NoteAdaptiveLfSmoothingChange(bool on, const std::vector<size_t>& changed,
+                                     size_t eligible);
   // Records the header fields --set-frame-types would drop, so the undo can
   // pass them back. Call before ApplySetFrameTypes.
   void NoteFrameTypeBeforeChange(const ParsedCodestream& parsed,
@@ -100,6 +102,8 @@ class UndoRecorder {
                                             const uint8_t* out_codestream,
                                             size_t out_size);
 
+  // Call right after a successful ApplyLfGlobalScale.
+  void NoteLfGlobalScaleAfterApply(const ParsedCodestream& cs);
   // Call immediately before ApplyLfGlobalScale when |file_out| is set.
   void CaptureLfGlobalScaleBeforeApply(const ParsedCodestream& cs,
                                        const std::vector<size_t>* only_frames,
@@ -109,11 +113,11 @@ class UndoRecorder {
   // Call immediately after a successful photon pass.
   void FinalizePhotonNoiseAfterApply(const ParsedCodestream& cs);
 
-  // Call after a successful forward --lf-dc-quant-mul (same mx,my,mb as CLI).
-  // |splice_frames| from ListLfDcQuantMulTargetFrames(cs, mul, only, ...) on
-  // the pre-apply codestream.
-  void NoteLfDcQuantMulForward(const std::vector<size_t>& splice_frames, float mx,
-                               float my, float mb);
+  // Call before --lf-dc-quant-mul / --set-lf-dc-quant with the frames it may
+  // touch (pre-apply |cs|); records each frame's original bundle (first call
+  // per frame wins). Unchanged frames are dropped when building the undo.
+  void NoteLfDcQuantBefore(const ParsedCodestream& cs,
+                           const std::vector<size_t>& frames);
 
   // Captures blending fields for each frame mentioned in |overrides| (first
   // mention per frame index only), before |ApplyFrameBlendOverrides|.
@@ -122,7 +126,14 @@ class UndoRecorder {
       const std::vector<FrameBlendOverride>& overrides);
 
   // Full bijective --keep-listed-frames reorder (every frame index kept once).
-  void NoteKeepReorder(KeepReorderUndoSpec spec);
+  void NoteKeepReorder(KeepReorderUndoSpec spec, uint32_t num_extra);
+  // After all edits: a frame whose blend source was stored in |before| (on a
+  // |before_w| x |before_h| canvas) but is no longer stored (e.g. a crop made
+  // a partial kReplace frame cover the canvas) gets its blending restored by
+  // the undo, since reading the output back loses the source slot.
+  void NoteHiddenBlendSources(const std::vector<FrameHeader>& before,
+                              uint32_t before_w, uint32_t before_h,
+                              const ParsedCodestream& after);
 
   bool has_any_undo_step() const { return has_any_step_; }
 
@@ -131,11 +142,6 @@ class UndoRecorder {
                             const char* restored_jxl,
                             std::string* out_line) const;
 
-  // Applies inverse ops to |out_codestream| (bytes of the written codestream)
-  // and compares the result to |expected_codestream| (byte-for-byte).
-  ReversibleCheckStatus VerifyRoundtripCodestream(
-      const std::vector<uint8_t>& expected_codestream,
-      const std::vector<uint8_t>& out_codestream) const;
 
   void FinalizePipelineCompatibility();
 
@@ -157,6 +163,9 @@ class UndoRecorder {
 
   // Pre-header snapshot (defaults if absent in bitstream).
   uint32_t orient_before_ = 1;
+  // Orientation tag of the output. Undo crops and frame regions are given in
+  // display space, which for the undo run is this orientation.
+  uint32_t orient_after_ = 1;
   BitDepth main_bit_depth_before_{};
   bool have_animation_before_ = false;
   uint32_t num_loops_before_ = 0;
@@ -171,45 +180,29 @@ class UndoRecorder {
   uint32_t crop_new_w_ = 0;
   uint32_t crop_new_h_ = 0;
 
-  bool gab_undo_ = false;
-  enum class GabUndoKind { kBlur, kSharpen };
-  GabUndoKind gab_undo_kind_ = GabUndoKind::kBlur;
-  float gab_undo_amount_ = 0.f;
-
-  bool epf_amp_undo_ = false;
-  float epf_amp_forward_factor_ = 1.f;
-
-  std::vector<bool> epf_rf_before_valid_;
-  std::vector<bool> epf_rf_snap_modular_;
-  std::vector<ParsedRestorationFilter> epf_rf_before_;
-  bool epf_restore_verify_ = false;
-  uint32_t epf_undo_mask_ = 0;
+  // Per frame: LoopFilterBundleSpec before the edits ("" = no loop filter).
+  std::vector<std::string> loop_filter_before_;
+  struct LoopFilterUndo {
+    size_t frame_index = 0;
+    std::string spec;
+  };
+  std::vector<LoopFilterUndo> loop_filter_undos_;
+  // Every frame with a loop filter changed and they all started out the same,
+  // so the undo needs no frame indices.
+  bool loop_filter_undo_uniform_ = false;
 
   bool opsin_undo_ = false;
-  bool opsin_set_exp_ = false;
-  bool opsin_set_temp_ = false;
-  bool opsin_set_tint_ = false;
-  bool opsin_set_hue_ = false;
-  float opsin_ev_ = 0.f;
-  float opsin_temp_ = 0.f;
-  float opsin_tint_ = 0.f;
-  float opsin_hue_ = 0.f;
-
-  bool opsin_bias_undo_ = false;
-  bool opsin_bias_set_[3] = {false, false, false};
-  float opsin_bias_v_[3] = {0.f, 0.f, 0.f};
-
-  bool opsin_quant_bias_undo_ = false;
-  bool opsin_quant_bias_set_[4] = {false, false, false, false};
-  float opsin_quant_bias_v_[4] = {0.f, 0.f, 0.f, 0.f};
+  std::string opsin_restore_spec_;
 
   struct FrameRegionUndo {
     size_t frame_index = 0;
-    uint32_t orient_before_header = 1;
-    int64_t old_display_x = 0;
-    int64_t old_display_y = 0;
-    uint64_t display_w = 0;
-    uint64_t display_h = 0;
+    // Original frame rectangle on the storage canvas.
+    uint32_t canvas_w = 0;
+    uint32_t canvas_h = 0;
+    int64_t old_storage_x = 0;
+    int64_t old_storage_y = 0;
+    uint64_t storage_w = 0;
+    uint64_t storage_h = 0;
   };
   std::vector<FrameRegionUndo> frame_region_undos_;
 
@@ -218,6 +211,13 @@ class UndoRecorder {
     std::vector<uint8_t> old_name_utf8;
   };
   std::vector<FrameNameUndo> frame_name_undos_;
+
+  // Frames whose adaptive LF smoothing flag was flipped to |lf_smoothing_on_|.
+  // The argv inverse covers every eligible frame in scope, so it is only exact
+  // when all of them flipped (|lf_smoothing_uniform_|).
+  std::vector<size_t> lf_smoothing_frames_;
+  bool lf_smoothing_on_ = false;
+  bool lf_smoothing_uniform_ = false;
 
   struct FrameTypeUndo {
     size_t frame_index = 0;
@@ -252,6 +252,7 @@ class UndoRecorder {
     size_t frame_index = 0;
     uint32_t old_scale = 0;
     uint8_t lf_chunk0_tail_trim_bytes = 0;
+    uint8_t forward_pad_bits = 0;  // zero bits the forward edit appended
   };
   std::vector<LfGlobalScaleUndoEntry> lf_global_scale_undos_;
 
@@ -270,9 +271,10 @@ class UndoRecorder {
   std::vector<PhotonBeforeSnap> photon_before_by_frame_;
   std::vector<PhotonNoiseUndoSpec> photon_undos_;
 
-  bool lf_dc_quant_mul_undo_ = false;
-  float lf_dc_quant_mul_forward_[3] = {1.f, 1.f, 1.f};
-  std::vector<size_t> lf_dc_splice_frames_;
+  // Original LF dequant bundle spec (LfDcQuantSpecOf) per input frame.
+  std::vector<std::pair<size_t, std::string>> lf_dc_quant_before_;
+  // Frames whose bundle differs at write time (set in FinalizeLfDcQuantUndo).
+  std::vector<std::pair<size_t, std::string>> lf_dc_quant_undos_;
 
   struct BlendUndo {
     size_t frame_index = 0;
@@ -286,6 +288,7 @@ class UndoRecorder {
 
   bool keep_reorder_undo_ = false;
   KeepReorderUndoSpec keep_reorder_spec_;
+  uint32_t keep_reorder_num_extra_ = 0;
 
   void BlockCs(const char* reason);
 };

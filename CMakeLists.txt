@@ -30,6 +30,7 @@ set(JXLTRAN_SOURCES
   "${JXLTRAN_SRC_DIR}/lfglobal.cc"
   "${JXLTRAN_SRC_DIR}/jxltran.cc"
   "${JXLTRAN_SRC_DIR}/orientation_compose.cc"
+  "${JXLTRAN_SRC_DIR}/exif.cc"
   "${JXLTRAN_SRC_DIR}/reversible_undo.cc"
   "${JXLTRAN_SRC_DIR}/photon_noise.cc"
   "${JXLTRAN_SRC_DIR}/operations.cc"
@@ -93,12 +94,15 @@ endif()
 # requires emcc on PATH). Incremental: only reruns if a dependency is newer
 # than web-demo/jxltran.js.
 if(JXLTRAN_STANDALONE)
+  set(JXLTRAN_BROTLI_SRC "" CACHE PATH
+      "Brotli source tree (with c/common, c/dec, c/enc) compiled into the wasm web demo, e.g. libjxl's third_party/brotli; empty: no brotli in the wasm")
   find_program(JXLTRAN_EMCC NAMES emcc)
-  if(JXLTRAN_EMCC)
+  if(JXLTRAN_EMCC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/web-demo/build.sh")
     set(JXLTRAN_WEB_JS "${CMAKE_CURRENT_SOURCE_DIR}/web-demo/jxltran.js")
     add_custom_command(
       OUTPUT "${JXLTRAN_WEB_JS}"
-      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/web-demo/build.sh"
+      COMMAND ${CMAKE_COMMAND} -E env "BROTLI_SRC=${JXLTRAN_BROTLI_SRC}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/web-demo/build.sh"
       WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/web-demo"
       DEPENDS ${JXLTRAN_SOURCES}
               "${CMAKE_CURRENT_SOURCE_DIR}/web-demo/build.sh"

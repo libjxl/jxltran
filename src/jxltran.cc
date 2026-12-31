@@ -33,6 +33,7 @@
 #include "reversible_undo.h"
 #include "opsin_adjust.h"
 #include "orientation_compose.h"
+#include "exif.h"
 #include "printf_macros.h"
 #include "restoration_filter.h"
 #include "spline_io.h"
@@ -753,6 +754,67 @@ static bool ParseEpfItersOpt(const char* s, EpfItersArg* out) {
   return true;
 }
 
+struct LfSmoothingArg {
+  bool set = false;
+  bool on = false;
+};
+
+static bool ParseLfSmoothingOpt(const char* s, LfSmoothingArg* out) {
+  if (strcmp(s, "on") == 0 || strcmp(s, "1") == 0) {
+    out->on = true;
+  } else if (strcmp(s, "off") == 0 || strcmp(s, "0") == 0) {
+    out->on = false;
+  } else {
+    fprintf(stderr, "jxltran: --set-lf-smoothing expects on or off, got '%s'\n",
+            s);
+    return false;
+  }
+  out->set = true;
+  return true;
+}
+
+struct LoopFilterArg {
+  bool set = false;
+  std::vector<jxltran::LoopFilterChange> changes;
+};
+
+// SPEC or FRAME:SPEC[,FRAME:SPEC...]; SPEC is "default" or hex.
+static bool ParseLoopFilterOpt(const char* s, LoopFilterArg* out) {
+  out->changes.clear();
+  const std::string all(s);
+  size_t start = 0;
+  while (start <= all.size()) {
+    size_t end = all.find(',', start);
+    if (end == std::string::npos) end = all.size();
+    const std::string tok = all.substr(start, end - start);
+    jxltran::LoopFilterChange ch;
+    std::string spec = tok;
+    const size_t colon = tok.find(':');
+    if (colon != std::string::npos) {
+      char* e = nullptr;
+      const unsigned long long fi = strtoull(tok.c_str(), &e, 10);
+      if (e != tok.c_str() + colon) {
+        fprintf(stderr, "jxltran: --set-loop-filter: bad frame index in '%s'\n",
+                tok.c_str());
+        return false;
+      }
+      ch.frame_index = static_cast<size_t>(fi);
+      spec = tok.substr(colon + 1);
+    }
+    if (!jxltran::ParseLoopFilterSpec(spec.c_str(), &ch.spec)) {
+      fprintf(stderr,
+              "jxltran: --set-loop-filter expects 'default' or a hex loop "
+              "filter bundle, got '%s'\n",
+              spec.c_str());
+      return false;
+    }
+    out->changes.push_back(std::move(ch));
+    start = end + 1;
+  }
+  out->set = true;
+  return true;
+}
+
 struct EpfAmpScaleArg {
   bool set = false;
   float factor = 1.f;
@@ -804,6 +866,48 @@ static bool ParsePhotonIsoOpt(const char* s, PhotonIsoArg* out) {
   }
   out->set = true;
   out->iso = v;
+  return true;
+}
+
+struct SetLfDcQuantArg {
+  bool set = false;
+  std::vector<jxltran::LfDcQuantChange> changes;
+};
+
+// SPEC or FRAME:SPEC[,FRAME:SPEC...]; SPEC is "default" or 12 hex digits.
+static bool ParseSetLfDcQuantOpt(const char* s, SetLfDcQuantArg* out) {
+  out->changes.clear();
+  const std::string all(s);
+  size_t start = 0;
+  while (start <= all.size()) {
+    size_t end = all.find(',', start);
+    if (end == std::string::npos) end = all.size();
+    const std::string tok = all.substr(start, end - start);
+    jxltran::LfDcQuantChange ch;
+    std::string spec = tok;
+    const size_t colon = tok.find(':');
+    if (colon != std::string::npos) {
+      char* e = nullptr;
+      const unsigned long long fi = strtoull(tok.c_str(), &e, 10);
+      if (e != tok.c_str() + colon) {
+        fprintf(stderr, "jxltran: --set-lf-dc-quant: bad frame index in '%s'\n",
+                tok.c_str());
+        return false;
+      }
+      ch.frame_index = static_cast<size_t>(fi);
+      spec = tok.substr(colon + 1);
+    }
+    if (!jxltran::ParseLfDcQuantSpec(spec.c_str(), &ch.spec)) {
+      fprintf(stderr,
+              "jxltran: --set-lf-dc-quant expects 'default' or 12 hex digits "
+              "(three positive finite F16 values), got '%s'\n",
+              spec.c_str());
+      return false;
+    }
+    out->changes.push_back(std::move(ch));
+    start = end + 1;
+  }
+  out->set = true;
   return true;
 }
 
@@ -872,9 +976,9 @@ struct LfGlobalScaleArg {
 static bool ParseLfGlobalScaleOpt(const char* s, LfGlobalScaleArg* out) {
   char* end = nullptr;
   unsigned long v = strtoul(s, &end, 10);
-  if (end == s || *end != '\0' || v < 1ul || v > 32768ul) {
+  if (end == s || *end != '\0' || v < 1ul || v > 73728ul) {
     fprintf(stderr,
-            "jxltran: --lf-global-scale expects an integer 1..32768, got '%s'\n",
+            "jxltran: --lf-global-scale expects an integer 1..73728, got '%s'\n",
             s);
     return false;
   }
@@ -944,6 +1048,38 @@ static bool ParseFramesArg(const char* s, FramesArg* out) {
   }
   out->indices = out->indices_ordered;
   std::sort(out->indices.begin(), out->indices.end());
+  return true;
+}
+
+struct LfGlobalScaleUnpadArg {
+  bool set = false;
+  std::vector<std::pair<size_t, uint8_t>> pairs;  // (frame, 1..7 bits)
+};
+
+static bool ParseLfGlobalScaleUnpadArg(const char* s, LfGlobalScaleUnpadArg* out) {
+  out->set = true;
+  out->pairs.clear();
+  const std::string all(s == nullptr ? "" : s);
+  size_t start = 0;
+  while (start <= all.size()) {
+    size_t end = all.find(',', start);
+    if (end == std::string::npos) end = all.size();
+    const std::string tok = all.substr(start, end - start);
+    char* e1 = nullptr;
+    const unsigned long fi = strtoul(tok.c_str(), &e1, 10);
+    char* e2 = nullptr;
+    const unsigned long n =
+        (e1 != tok.c_str() && *e1 == ':') ? strtoul(e1 + 1, &e2, 10) : 0;
+    if (e2 == nullptr || e2 == e1 + 1 || *e2 != '\0' || n < 1 || n > 7) {
+      fprintf(stderr,
+              "jxltran: --lf-global-scale-unpad expects FRAME:BITS[,...] with "
+              "BITS 1..7, got '%s'\n",
+              tok.c_str());
+      return false;
+    }
+    out->pairs.emplace_back(static_cast<size_t>(fi), static_cast<uint8_t>(n));
+    start = end + 1;
+  }
   return true;
 }
 
@@ -1070,15 +1206,7 @@ static bool ParseKeepFramesArg(const char* s, KeepFramesArg* out) {
               "jxltran: --keep-frames: frame index out of range near '%s'\n", p);
       return false;
     }
-    const size_t idx = static_cast<size_t>(v);
-    bool seen = false;
-    for (size_t x : out->indices_ordered) {
-      if (x == idx) {
-        seen = true;
-        break;
-      }
-    }
-    if (!seen) out->indices_ordered.push_back(idx);
+    out->indices_ordered.push_back(static_cast<size_t>(v));
     p = end;
     while (*p == ' ' || *p == '\t') ++p;
     if (*p == ',') {
@@ -1096,6 +1224,8 @@ static bool ParseKeepFramesArg(const char* s, KeepFramesArg* out) {
   }
   out->indices = out->indices_ordered;
   std::sort(out->indices.begin(), out->indices.end());
+  out->indices.erase(std::unique(out->indices.begin(), out->indices.end()),
+                     out->indices.end());
   return true;
 }
 
@@ -2218,8 +2348,11 @@ struct Args {
   PhotonIsoArg photon_iso;
   const char* photon_weights = nullptr;
   LfDcQuantMulArg lf_dc_quant_mul;
+  SetLfDcQuantArg set_lf_dc_quant;
   LfGlobalScaleArg lf_global_scale;
   EpfItersArg epf_iters;
+  LfSmoothingArg lf_smoothing;
+  LoopFilterArg loop_filter;
   EpfAmpScaleArg epf_amp_scale;
   EpfUniformArg epf_uniform;
   const char* gab_blur = nullptr;
@@ -2231,8 +2364,10 @@ struct Args {
   const char* extract_jumbf = nullptr;
   const char* extract_splines = nullptr;
   const char* set_splines_from = nullptr;
+  const char* set_opsin = nullptr;
   FramesArg clear_splines_frames;
   LfChunk0TailTrimArg lf_chunk0_tail_trim;
+  LfGlobalScaleUnpadArg lf_global_scale_unpad;
   const char* set_exif = nullptr;
   const char* set_xmp = nullptr;
   const char* set_jumbf = nullptr;
@@ -2274,16 +2409,20 @@ struct Args {
   }
 
   bool NeedsLfDcQuantMul() const { return lf_dc_quant_mul.set; }
+  bool NeedsSetLfDcQuant() const { return set_lf_dc_quant.set; }
 
   bool NeedsLfGlobalScale() const { return lf_global_scale.set; }
 
   bool NeedsEpfIters() const { return epf_iters.set; }
+  bool NeedsLfSmoothing() const { return lf_smoothing.set; }
+  bool NeedsLoopFilter() const { return loop_filter.set; }
 
   bool NeedsEpfAmpScale() const { return epf_amp_scale.set; }
 
   bool NeedsEpfUniformity() const { return epf_uniform.set; }
 
   bool NeedsSplinesSet() const { return set_splines_from != nullptr; }
+  bool NeedsSetOpsin() const { return set_opsin != nullptr; }
 
   bool NeedsClearSplinesFrames() const { return clear_splines_frames.set; }
 
@@ -2455,7 +2594,9 @@ struct Args {
                             "  6 = rotate 90 clockwise (alias: 90)\n"
                             "  7 = flip H + rotate 90 CW\n"
                             "  8 = rotate 90 counter-clockwise (alias: 270)\n"
-                            "Aliases 90, 180, 270 are degrees of rotation clockwise.",
+                            "Aliases 90, 180, 270 are degrees of rotation clockwise.\n"
+                            "On a recompressed JPEG (jbrd box), the Exif orientation\n"
+                            "tag is updated too, so the reconstructed JPEG matches.",
                             &set_orientation, ParseOrientationOpt);
     cmdline->AddOptionValue(
         '\0', "set-orientation-relative", "1..8|90|180|270",
@@ -2593,6 +2734,14 @@ struct Args {
         "    as the forward run (do not negate). At least one of those sliders "
         "must be set.",
         &opsin_inverse, &jpegxl::tools::SetBooleanTrue);
+    cmdline->AddOptionValue(
+        '\0', "set-opsin", "SPEC",
+        "Set the XYB inverse opsin bundle exactly (bit-exact; used by undo "
+        "commands of the --opsin-* options). SPEC is 'default' (default "
+        "transform data), 'implicit' (custom transform data with the default "
+        "opsin bundle) or 64 hex digits: the 16 F16 values inv_mat[9], "
+        "opsin_biases[3], quant_biases[4].",
+        &set_opsin, StoreExtractIccPath);
     cmdline->AddHelpText("\nCrop:", 0);
     cmdline->AddOptionValue(
         '\0', "crop", "WxH or WxHXY",
@@ -2635,10 +2784,10 @@ struct Args {
         '\0', "keep-frames", "N[,N...]",
         "With --keep-listed-frames only: codestream frame indices to keep, in "
         "output\n"
-        "order (reorder and/or subset; first occurrence wins; duplicate indices "
-        "are\n"
-        "deduplicated). Other frame-level operations still use --frames when "
-        "given.\n"
+        "order (reorder and/or subset; an index may repeat to copy the frame, "
+        "e.g.\n"
+        "0,1,2,1 for ping-pong). Other frame-level operations still use "
+        "--frames when given.\n"
         "When --keep-listed-frames is set and --keep-frames is omitted, "
         "--frames supplies\n"
         "the keep list (backward compatible).",
@@ -2648,15 +2797,17 @@ struct Args {
         "Rewrite the codestream to contain only the frames listed in "
         "--keep-frames\n"
         "(or in --frames when --keep-frames is omitted), in the order given "
-        "(reorder\n"
-        "and/or subset; first occurrence of each index wins; duplicates are "
-        "deduplicated).\n"
+        "(reorder,\n"
+        "subset and/or repeat; with --frames, duplicates are deduplicated).\n"
         "Verbatim compressed frame data is preserved; the last kept frame must "
         "be regular or\n"
         "skip-progressive.\n"
-        "Decoding the result can fail if a kept frame still depends on a "
-        "dropped reference\n"
-        "or blend source. Requires OUTPUT and (--keep-frames or --frames).",
+        "A warning is printed when a kept frame now blends over, updates or "
+        "takes patches\n"
+        "from a different reference frame than before (e.g. reversing an "
+        "animation whose\n"
+        "frames only store what changed). Requires OUTPUT and (--keep-frames "
+        "or --frames).",
         &keep_listed_frames, &jpegxl::tools::SetBooleanTrue);
     cmdline->AddOptionValue(
         '\0', "append-jxl", "FILE",
@@ -2841,22 +2992,64 @@ struct Args {
         "TOC strip / center-first shuffle (TOC permutation may be non-empty).",
         &lf_dc_quant_mul, ParseLfDcQuantMulOpt);
     cmdline->AddOptionValue(
+        '\0', "set-lf-dc-quant", "SPEC|FRAME:SPEC[,...]",
+        "Set the LF channel dequantization bundle exactly (bit-exact; used by "
+        "undo commands of --lf-dc-quant-mul).\n"
+        "SPEC is 'default' (the 1-bit implicit-default bundle) or 12 hex "
+        "digits: the three F16 wire values X, Y, B (explicit form).\n"
+        "Without FRAME it applies to every regular / skip-progressive frame "
+        "(or those in --frames).",
+        &set_lf_dc_quant, ParseSetLfDcQuantOpt);
+    cmdline->AddOptionValue(
         '\0', "lf-global-scale", "N",
         "VarDCT only: set the quantizer global_scale U32 in LF-global (same "
         "QuantizerParams bundle as libjxl immediately after LF dequant). "
-        "Integer 1..32768; leaves quant_dc unchanged from the input. Same spline / "
+        "Integer 1..73728 (libjxl itself encodes at most 32768, JPEG recompression uses 65536); leaves quant_dc unchanged from the input. Same spline / "
         "TOC-strip constraints as --lf-dc-quant-mul.",
         &lf_global_scale, ParseLfGlobalScaleOpt);
+    cmdline->AddOptionValue(
+        '\0', "lf-global-scale-unpad", "FRAME:BITS[,...]",
+        "With --lf-global-scale: write the canonical quantizer bundle and drop "
+        "BITS (1..7) zero bits from the end of LF-global section 0 instead of "
+        "padding. Emitted by undo commands to remove padding that an earlier "
+        "--lf-global-scale appended.",
+        &lf_global_scale_unpad, ParseLfGlobalScaleUnpadArg);
     cmdline->AddOptionValue(
         '\0', "set-epf-iters", "N",
         "Set edge-preserving filter (EPF) iteration count (0–3) in the frame "
         "restoration\n"
-        "bundle (same 2-bit field as libjxl). VarDCT fully-specified defaults "
-        "use 2;\n"
-        "modular defaults use 0. Enabling EPF on modular sets "
+        "bundle (same 2-bit field as libjxl). The all-default loop filter "
+        "means 2;\n"
+        "libjxl writes an explicit 0 for modular frames. Enabling EPF on "
+        "modular sets "
         "epf_sigma_for_modular to 1.0\n"
         "when it was unset/zero. LF and reference-only frames are skipped.",
         &epf_iters, ParseEpfItersOpt);
+    cmdline->AddOptionValue(
+        '\0', "set-loop-filter", "SPEC|FRAME:SPEC[,...]",
+        "Replace the whole loop filter (restoration filter) bundle: Gaborish "
+        "and EPF.\n"
+        "SPEC is 'default' (the 1-bit all-default bundle) or the hex of a "
+        "serialized\n"
+        "bundle. Without FRAME it applies to every regular / skip-progressive "
+        "frame\n"
+        "(or those in --frames). This is what --check_reversible emits to undo "
+        "--gab-*\n"
+        "and --set-epf-* edits exactly.",
+        &loop_filter, ParseLoopFilterOpt);
+    cmdline->AddOptionValue(
+        '\0', "set-lf-smoothing", "on|off",
+        "Enable or disable adaptive LF smoothing (the frame-header flag "
+        "libjxl calls\n"
+        "kSkipAdaptiveDCSmoothing) in VarDCT regular / skip-progressive "
+        "frames. Frames\n"
+        "that take their LF from an LF frame never smooth and are skipped. "
+        "Turning it on\n"
+        "for a chroma-subsampled frame, or with JPEG reconstruction data, only "
+        "warns:\n"
+        "libjxl rejects the former and reconstructs a different JPEG for the "
+        "latter.",
+        &lf_smoothing, ParseLfSmoothingOpt);
     cmdline->AddOptionValue(
         '\0', "set-epf-amplitude-scale", "F",
         "Scale overall EPF strength by factor F (>1 stronger, <1 weaker).\n"
@@ -2968,9 +3161,7 @@ struct Args {
 }  // namespace
 
 static uint32_t EpfItersEffectiveForInfo(const jxltran::FrameHeader& fh) {
-  if (fh.restoration.all_default) {
-    return (fh.encoding == jxltran::kFrameEncModular) ? 0u : 2u;
-  }
+  if (fh.restoration.all_default) return 2;
   return std::min(3u, fh.restoration.epf_iters);
 }
 
@@ -2986,13 +3177,16 @@ static bool InfoModeUsesNonDefaultOptions(const Args& a) {
          a.keep_frames.set || a.keep_listed_frames ||
          a.group_order != jxltran::TocGroupOrderCli::kKeep || a.photon_iso.set ||
          a.photon_weights != nullptr || a.lf_dc_quant_mul.set ||
+         a.set_lf_dc_quant.set ||
          a.lf_global_scale.set || a.set_splines_from != nullptr ||
          a.clear_splines_frames.set ||
          a.lf_chunk0_tail_trim.set ||
          a.gab_blur != nullptr ||
          a.gab_sharpen != nullptr || a.gab_weights != nullptr ||
          a.NeedsEpfIters() || a.NeedsEpfAmpScale() || a.NeedsEpfUniformity() ||
-         a.NeedsOpsinAdjust() || a.opsin_inverse || a.NeedsSetFrameBlends() ||
+         a.NeedsLfSmoothing() || a.NeedsLoopFilter() ||
+         a.NeedsOpsinAdjust() || a.opsin_inverse || a.NeedsSetOpsin() ||
+         a.NeedsSetFrameBlends() ||
          a.NeedsSetFrameDurations() || a.NeedsSetFrameNames() ||
          a.NeedsSetFrameTypes() || a.NeedsSetFrameRegions() ||
          a.append_jxl != nullptr ||
@@ -3277,6 +3471,15 @@ static void PrintJxlInfoStdout(const jxltran::ParsedCodestream& parsed) {
              i, ew[0], ew[1], ew[2], ew[3], ew[4], ew[5]);
       const uint32_t epf_it = EpfItersEffectiveForInfo(fh);
       printf("epf_iters: %" PRIuS " %u\n", i, epf_it);
+      if (jxltran::FrameHasAdaptiveLfSmoothingFlag(fh)) {
+        // "subsampled": smoothing cannot be turned on for this frame.
+        const bool subsampled = fh.jpeg_upsampling[0] != 0 ||
+                                fh.jpeg_upsampling[1] != 0 ||
+                                fh.jpeg_upsampling[2] != 0;
+        printf("lf_smoothing: %" PRIuS " %s%s\n", i,
+               jxltran::FrameAdaptiveLfSmoothingOn(fh) ? "on" : "off",
+               subsampled ? " subsampled" : "");
+      }
       float epf_amp = 0.f;
       if (jxltran::EpfEffectiveAmplitudeForInfo(
               fh.encoding == jxltran::kFrameEncModular,
@@ -3315,9 +3518,100 @@ static void PrintJxlInfoStdout(const jxltran::ParsedCodestream& parsed) {
   }
 }
 
-// Replaces all jxlc/jxlp boxes with a single jxlc carrying |codestream|.
+// Codestream byte offsets of each frame start and of the end (the first entry
+// is also the end of the image header). Empty if |cs| does not parse.
+static std::vector<size_t> CodestreamBoundaries(const std::vector<uint8_t>& cs) {
+  jxltran::ParsedCodestream p;
+  if (!jxltran::ReadCodestream(cs.data(), cs.size(), &p)) return {};
+  std::vector<size_t> b;
+  for (const auto& fu : p.frames) b.push_back(fu.original_frame_byte_offset);
+  b.push_back(cs.size());
+  return b;
+}
+
+// Moves split points of |old_cs| to the same place in the structure of
+// |new_cs|: a split on a frame boundary stays on that boundary, one inside the
+// image header or a frame keeps its offset from where that part starts.
+static std::vector<size_t> MapCodestreamCuts(const std::vector<uint8_t>& old_cs,
+                                             const std::vector<uint8_t>& new_cs,
+                                             const std::vector<size_t>& cuts) {
+  const std::vector<size_t> ob = CodestreamBoundaries(old_cs);
+  const std::vector<size_t> nb = CodestreamBoundaries(new_cs);
+  std::vector<size_t> out;
+  size_t prev = 0;
+  for (size_t c : cuts) {
+    size_t m = std::min(c, new_cs.size());
+    if (!ob.empty() && !nb.empty()) {
+      const size_t of = ob.size() - 1;  // frame counts
+      const size_t nf = nb.size() - 1;
+      if (c < ob[0]) {
+        m = std::min(c, nb[0]);
+      } else {
+        for (size_t i = 0; i <= of; ++i) {
+          if (c == ob[i]) {
+            m = i == of ? new_cs.size() : (i < nf ? nb[i] : new_cs.size());
+            break;
+          }
+          if (i < of && c < ob[i + 1]) {
+            m = i < nf ? nb[i] + std::min(c - ob[i], nb[i + 1] - nb[i])
+                       : new_cs.size();
+            break;
+          }
+        }
+      }
+    }
+    m = std::max(m, prev);
+    out.push_back(m);
+    prev = m;
+  }
+  return out;
+}
+
+// Puts |codestream| back into the container. With jxlp boxes, their number,
+// positions and counters stay and the split points follow the codestream
+// structure (see MapCodestreamCuts), so an edit that is undone gives back the
+// original file. Otherwise the codestream goes into one jxlc box.
 static void ReplaceCodestreamInBoxes(std::vector<jxltran::JxlBox>* boxes,
-                                      std::vector<uint8_t> codestream) {
+                                     const std::vector<uint8_t>& old_cs,
+                                     std::vector<uint8_t> codestream) {
+  std::vector<size_t> jxlp_at;
+  bool has_jxlc = false;
+  for (size_t i = 0; i < boxes->size(); ++i) {
+    if (memcmp((*boxes)[i].type, "jxlc", 4) == 0) has_jxlc = true;
+    if (memcmp((*boxes)[i].type, "jxlp", 4) == 0) jxlp_at.push_back(i);
+  }
+  const auto counter = [&](size_t i) {
+    const std::vector<uint8_t>& d = (*boxes)[i].data;
+    return (static_cast<uint32_t>(d[0]) << 24 | d[1] << 16 | d[2] << 8 | d[3]) &
+           0x7fffffffu;
+  };
+  bool keep_jxlp = !jxlp_at.empty() && !has_jxlc;
+  size_t old_total = 0;
+  for (size_t i : jxlp_at) {
+    if ((*boxes)[i].data.size() < 4) keep_jxlp = false;
+    old_total += (*boxes)[i].data.size() - 4;
+  }
+  if (keep_jxlp && old_total == old_cs.size()) {
+    std::sort(jxlp_at.begin(), jxlp_at.end(),
+              [&](size_t a, size_t b) { return counter(a) < counter(b); });
+    std::vector<size_t> cuts;
+    size_t acc = 0;
+    for (size_t k = 0; k + 1 < jxlp_at.size(); ++k) {
+      acc += (*boxes)[jxlp_at[k]].data.size() - 4;
+      cuts.push_back(acc);
+    }
+    cuts = MapCodestreamCuts(old_cs, codestream, cuts);
+    cuts.push_back(codestream.size());
+    size_t start = 0;
+    for (size_t k = 0; k < jxlp_at.size(); ++k) {
+      std::vector<uint8_t>& d = (*boxes)[jxlp_at[k]].data;
+      d.resize(4);  // keep the counter word, including the last-box flag
+      d.insert(d.end(), codestream.begin() + start,
+               codestream.begin() + cuts[k]);
+      start = cuts[k];
+    }
+    return;
+  }
   boxes->erase(
       std::remove_if(
           boxes->begin(), boxes->end(),
@@ -3341,7 +3635,83 @@ static void ReplaceCodestreamInBoxes(std::vector<jxltran::JxlBox>* boxes,
   PatchFtypMinorVersion(boxes, 0);
 }
 
-int main(int argc, const char* argv[]) {
+// True while --check_reversible runs the undo command it just printed, so that
+// nested run stays quiet about its own undo.
+static bool g_running_undo_check = false;
+
+// Metadata boxes as (type, content) pairs, brob-wrapped ones decompressed when
+// possible, for comparing what an undo restored.
+static std::vector<std::pair<std::string, std::vector<uint8_t>>>
+MetadataBoxContents(const std::vector<jxltran::JxlBox>& boxes) {
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> out;
+  for (const jxltran::JxlBox& b : boxes) {
+    static const char* kStructural[] = {"JXL ", "ftyp", "jxll", "jxlc", "jxlp"};
+    bool structural = false;
+    for (const char* t : kStructural) {
+      if (memcmp(b.type, t, 4) == 0) structural = true;
+    }
+    if (structural) continue;
+    std::string type(b.type, 4);
+    std::vector<uint8_t> data = b.data;
+#ifdef JXLTRAN_HAVE_BROTLI
+    std::vector<uint8_t> plain;
+    if (type == "brob" && b.data.size() >= 4 &&
+        jxltran::BrotliDecompressBuffer(b.data.data() + 4, b.data.size() - 4,
+                                        &plain)) {
+      type.assign(reinterpret_cast<const char*>(b.data.data()), 4);
+      data = std::move(plain);
+    }
+#endif
+    out.emplace_back(std::move(type), std::move(data));
+  }
+  return out;
+}
+
+// Splits a command line as printed by BuildUndoCommandLine (POSIX shell
+// quoting: '...', "..." and backslash escapes) back into arguments.
+static bool SplitShellCommand(const std::string& s,
+                              std::vector<std::string>* out) {
+  out->clear();
+  std::string cur;
+  bool in_word = false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c == ' ' || c == '\t' || c == '\n') {
+      if (in_word) out->push_back(cur);
+      cur.clear();
+      in_word = false;
+    } else if (c == '\'') {
+      const size_t end = s.find('\'', i + 1);
+      if (end == std::string::npos) return false;
+      cur.append(s, i + 1, end - i - 1);
+      i = end;
+      in_word = true;
+    } else if (c == '"') {
+      size_t j = i + 1;
+      for (; j < s.size() && s[j] != '"'; ++j) {
+        if (s[j] == '\\' && j + 1 < s.size()) ++j;
+        cur.push_back(s[j]);
+      }
+      if (j >= s.size()) return false;
+      i = j;
+      in_word = true;
+    } else if (c == '\\' && i + 1 < s.size()) {
+      cur.push_back(s[++i]);
+      in_word = true;
+    } else {
+      cur.push_back(c);
+      in_word = true;
+    }
+  }
+  if (in_word) out->push_back(cur);
+  return true;
+}
+
+static int RunJxltran(int argc, const char* argv[]);
+
+int main(int argc, const char* argv[]) { return RunJxltran(argc, argv); }
+
+static int RunJxltran(int argc, const char* argv[]) {
   Args args;
   jpegxl::tools::CommandLineParser cmdline;
   args.AddCommandLineOptions(&cmdline);
@@ -3373,6 +3743,11 @@ int main(int argc, const char* argv[]) {
                             args.extract_jumbf != nullptr;
   const bool meta_set = args.set_exif != nullptr || args.set_xmp != nullptr ||
                          args.set_jumbf != nullptr;
+  if (args.lf_global_scale_unpad.set && !args.NeedsLfGlobalScale()) {
+    fprintf(stderr,
+            "jxltran: --lf-global-scale-unpad requires --lf-global-scale\n");
+    return 1;
+  }
   if (args.GabOptionCount() > 1) {
     fprintf(stderr,
             "jxltran: use at most one of --gab-blur, --gab-sharpen, "
@@ -3382,20 +3757,24 @@ int main(int argc, const char* argv[]) {
   if (args.frames.set && !args.keep_listed_frames &&
       args.GabOptionCount() == 0 &&
       !args.NeedsPhotonNoiseAny() && !args.NeedsLfDcQuantMul() &&
+      !args.NeedsSetLfDcQuant() &&
       !args.NeedsLfGlobalScale() &&
       !args.NeedsSplinesSet() &&
       !args.NeedsClearSplinesFrames() && !args.NeedsLfGlobalChunk0TailTrim() &&
       args.group_order == jxltran::TocGroupOrderCli::kKeep &&
       !args.NeedsEpfIters() && !args.NeedsEpfAmpScale() &&
-      !args.NeedsEpfUniformity() && !args.NeedsSetFrameBlends() &&
+      !args.NeedsEpfUniformity() && !args.NeedsLfSmoothing() &&
+      !args.NeedsLoopFilter() &&
+      !args.NeedsSetFrameBlends() &&
       !args.NeedsSetFrameDurations() && !args.NeedsSetFrameNames() &&
       !args.NeedsSetFrameTypes() && !args.NeedsSetFrameRegions()) {
     fprintf(stderr,
             "jxltran: --frames requires at least one of --gab-blur, "
             "--gab-sharpen, --gab-weights, --set-epf-iters, "
+            "--set-lf-smoothing, --set-loop-filter, "
             "--set-epf-amplitude-scale, --set-epf-uniformity, "
             "--set-photon-noise-iso, --set-photon-noise-weights, "
-            "--lf-dc-quant-mul, --lf-global-scale, "
+            "--lf-dc-quant-mul, --set-lf-dc-quant, --lf-global-scale, "
             "--set-splines-from, --clear-splines-frames, "
             "--lf-global-chunk0-tail-trim-bytes, --set-frame-names, "
             "--set-frame-types, --set-frame-region, or a\n"
@@ -3568,6 +3947,20 @@ int main(int argc, const char* argv[]) {
   } else {
     codestream = input;
   }
+  // For --check_reversible: the restored file's metadata boxes are compared
+  // with these.
+  const std::vector<jxltran::JxlBox> input_boxes = boxes;
+  // A last box with size 0 ("extends to end of file") is written back that way
+  // when the output ends with a box of the same type.
+  const bool input_last_box_to_eof =
+      !boxes.empty() && boxes.back().header_size == 8 &&
+      input.size() >= boxes.back().file_offset + 4 &&
+      input[boxes.back().file_offset] == 0 &&
+      input[boxes.back().file_offset + 1] == 0 &&
+      input[boxes.back().file_offset + 2] == 0 &&
+      input[boxes.back().file_offset + 3] == 0;
+  char input_last_box_type[4] = {0, 0, 0, 0};
+  if (input_last_box_to_eof) memcpy(input_last_box_type, boxes.back().type, 4);
 
   if (meta_set && !input_was_container) {
     jxltran::JxlBox jxl_magic;
@@ -3638,6 +4031,23 @@ int main(int argc, const char* argv[]) {
       }
       if (args.info) {
         PrintJxlInfoStdout(parsed);
+        // The orientation tag in the Exif box: for a recompressed JPEG, what
+        // the reconstructed JPEG says.
+        bool exif_present = false;
+        bool exif_brob_unreadable = false;
+        uint32_t exif_orient = 1;
+        if (is_container &&
+            jxltran::ContainerExifOrientation(boxes, &exif_present,
+                                              &exif_orient,
+                                              &exif_brob_unreadable)) {
+          if (exif_present) {
+            printf("exif_box_orientation: %u\n", exif_orient);
+          } else {
+            printf("exif_box_orientation: none\n");
+          }
+        } else if (exif_brob_unreadable) {
+          printf("exif_box_orientation: unknown (brob, no brotli)\n");
+        }
         if (args.verbose) {
           jxltran::PrintCodestreamTocLayoutVerbose(stdout, parsed);
         }
@@ -3668,8 +4078,34 @@ int main(int argc, const char* argv[]) {
   }
 
   // ── Apply strip ───────────────────────────────────────────────────────────
-  if (is_container && args.strip != 0) {
-    jxltran::StripBoxesByType(&boxes, args.strip);
+  // Only strips that actually remove a box matter (for reversibility).
+  uint32_t strip_removed = 0;
+  if (args.strip != 0) {
+    static const struct {
+      uint32_t flag;
+      const char* name;
+    } kStripNames[] = {{jxltran::kStripExif, "exif"},
+                       {jxltran::kStripXmp, "xmp"},
+                       {jxltran::kStripJumbf, "jumbf"},
+                       {jxltran::kStripJbrd, "jbrd"},
+                       {jxltran::kStripAll, "all"}};
+    for (const auto& sn : kStripNames) {
+      if (args.strip == jxltran::kStripAll
+              ? sn.flag != jxltran::kStripAll
+              : (args.strip & sn.flag) == 0 || sn.flag == jxltran::kStripAll) {
+        continue;
+      }
+      const size_t before = boxes.size();
+      if (is_container) jxltran::StripBoxesByType(&boxes, sn.flag);
+      if (boxes.size() != before) {
+        strip_removed |= sn.flag;
+      } else if (!g_running_undo_check) {
+        fprintf(stderr,
+                "jxltran: warning: --strip=%s: the input has no such metadata; "
+                "nothing stripped\n",
+                sn.name);
+      }
+    }
   }
 
   // ── Apply brob transform ──────────────────────────────────────────────────
@@ -3770,7 +4206,7 @@ int main(int argc, const char* argv[]) {
       return 1;
     }
     if (is_container) {
-      ReplaceCodestreamInBoxes(&boxes, std::move(merged_cs));
+      ReplaceCodestreamInBoxes(&boxes, primary_cs, std::move(merged_cs));
     } else {
       codestream = std::move(merged_cs);
     }
@@ -3785,18 +4221,23 @@ int main(int argc, const char* argv[]) {
                                args.set_xmp != nullptr ||
                                args.set_jumbf != nullptr;
     if (!jxltran::ArgsBoxPipelineReversibleForUndo(
-            args.strip != 0, args.jxlp != JxlpOpt::kAsIs,
+            strip_removed != 0, args.jxlp != JxlpOpt::kAsIs,
             args.box_order.order != jxltran::BoxOrder::kAsIs,
             args.brob.mode != jxltran::BrobOpt::kAsIs,
             args.append_jxl != nullptr, meta_set_cur)) {
       undo_rec.SetBoxPipelineNotReversible(
           "strip/jxlp/box-order/brob/append-jxl/metadata");
     }
+    if (args.container == ContainerOpt::kNo && is_container &&
+        jxltran::HasMetadataBoxes(boxes)) {
+      undo_rec.SetBoxPipelineNotReversible(
+          "--container=no drops metadata boxes");
+    }
     if (args.NeedsClearSplinesFrames() && !args.NeedsLfGlobalChunk0TailTrim()) {
       undo_rec.SetCodestreamNotReversible(
           "standalone --clear-splines-frames (undo not emitted)");
     }
-    if (args.gab_weights != nullptr || args.NeedsSetFrameDurations()) {
+    if (args.NeedsSetFrameDurations()) {
       undo_rec.SetCodestreamNotReversible(
           "operation not in undo scope (see WIP.md)");
     }
@@ -3805,12 +4246,15 @@ int main(int argc, const char* argv[]) {
   const bool needs_codestream_transform =
       args.NeedsHeaderMod() || args.crop.set || args.GabOptionCount() > 0 ||
       args.NeedsPhotonNoiseAny() || args.NeedsLfDcQuantMul() ||
+      args.NeedsSetLfDcQuant() ||
       args.NeedsLfGlobalScale() || args.NeedsSplinesSet() ||
       args.NeedsClearSplinesFrames() || args.NeedsLfGlobalChunk0TailTrim() ||
       args.NeedsEpfIters() || args.NeedsEpfAmpScale() ||
-      args.NeedsEpfUniformity() ||
+      args.NeedsEpfUniformity() || args.NeedsLfSmoothing() ||
+      args.NeedsLoopFilter() ||
       args.group_order != jxltran::TocGroupOrderCli::kKeep ||
-      args.NeedsOpsinAdjust() || args.NeedsKeepListedFrames() ||
+      args.NeedsOpsinAdjust() || args.NeedsSetOpsin() ||
+      args.NeedsKeepListedFrames() ||
       args.NeedsSetFrameBlends() || args.NeedsSetFrameDurations() ||
       args.NeedsSetFrameNames() || args.NeedsSetFrameTypes() ||
       args.NeedsSetFrameRegions();
@@ -3833,6 +4277,14 @@ int main(int argc, const char* argv[]) {
         codestream_before_transform = codestream;
       }
     }
+    // JPEG reconstruction data kept in the output (after --strip).
+    const bool keeps_jbrd =
+        is_container &&
+        std::any_of(boxes.begin(), boxes.end(), [](const jxltran::JxlBox& b) {
+          return memcmp(b.type, "jbrd", 4) == 0;
+        });
+    uint32_t orientation_in = 1;
+    uint32_t orientation_out = 1;
     auto transform_codestream = [&](std::vector<uint8_t>* cs) -> bool {
       const uint8_t* orig_bytes = cs->data();
       const size_t orig_size = cs->size();
@@ -3840,6 +4292,13 @@ int main(int argc, const char* argv[]) {
       if (!jxltran::ReadCodestream(orig_bytes, orig_size, &parsed)) {
         return false;
       }
+      const jxltran::ImageMetadata metadata_before = parsed.image.metadata;
+      std::vector<jxltran::FrameHeader> frame_headers_before;
+      for (const jxltran::FramedUnit& fu : parsed.frames) {
+        frame_headers_before.push_back(fu.frame);
+      }
+      const uint32_t canvas_w_before = parsed.image.size.width;
+      const uint32_t canvas_h_before = parsed.image.size.height;
       if (args.file_out) {
         undo_rec.CapturePreHeader(parsed);
         if (args.frames.set) {
@@ -3855,6 +4314,7 @@ int main(int argc, const char* argv[]) {
       if (input_orient_for_crop < 1 || input_orient_for_crop > 8) {
         input_orient_for_crop = 1;
       }
+      orientation_in = input_orient_for_crop;
       const uint32_t input_sw_for_crop = parsed.image.size.width;
       const uint32_t input_sh_for_crop = parsed.image.size.height;
       if (args.NeedsHeaderMod()) {
@@ -3916,6 +4376,8 @@ int main(int argc, const char* argv[]) {
               args.tps.set, args.intensity_target.set);
         }
       }
+      const std::string opsin_spec_before =
+          jxltran::OpsinSpecOf(parsed.image.metadata);
       if (args.NeedsOpsinAdjust()) {
         jxltran::OpsinAdjustParams oa;
         oa.undo_inverse = args.opsin_inverse;
@@ -3959,38 +4421,13 @@ int main(int argc, const char* argv[]) {
         }
         if (opsin_changed) wrote_anything = true;
       }
-      if (args.file_out && args.NeedsOpsinSliderArgs() && !args.opsin_inverse) {
-        undo_rec.NoteOpsinAdjust(
-            args.opsin_exposure.set, args.opsin_temperature.set,
-            args.opsin_tint.set, args.opsin_hue.set, args.opsin_exposure.value,
-            args.opsin_temperature.value, args.opsin_tint.value,
-            args.opsin_hue.value);
+      if (args.NeedsSetOpsin()) {
+        if (!jxltran::ApplySetOpsin(&parsed, args.set_opsin)) return false;
+        wrote_anything = true;
       }
-      if (args.file_out && !args.opsin_inverse &&
-          (args.opsin_bias_x.set || args.opsin_bias_y.set ||
-           args.opsin_bias_b.set)) {
-        const bool set_bias[3] = {args.opsin_bias_x.set, args.opsin_bias_y.set,
-                                  args.opsin_bias_b.set};
-        float undo_bias[3];
-        jxltran::ComputeOpsinBiasUndoToImplicitDefault(parsed.image.metadata,
-                                                       set_bias, undo_bias);
-        undo_rec.NoteOpsinBiasAdjust(
-            args.opsin_bias_x.set, args.opsin_bias_y.set, args.opsin_bias_b.set,
-            undo_bias[0], undo_bias[1], undo_bias[2]);
-      }
-      if (args.file_out && !args.opsin_inverse &&
-          (args.opsin_quant_bias_0.set || args.opsin_quant_bias_1.set ||
-           args.opsin_quant_bias_2.set || args.opsin_quant_bias_3.set)) {
-        const bool set_q[4] = {
-            args.opsin_quant_bias_0.set, args.opsin_quant_bias_1.set,
-            args.opsin_quant_bias_2.set, args.opsin_quant_bias_3.set};
-        float undo_q[4];
-        jxltran::ComputeQuantBiasUndoToImplicitDefault(parsed.image.metadata, set_q,
-                                                     undo_q);
-        undo_rec.NoteOpsinQuantBiasAdjust(
-            args.opsin_quant_bias_0.set, args.opsin_quant_bias_1.set,
-            args.opsin_quant_bias_2.set, args.opsin_quant_bias_3.set, undo_q[0],
-            undo_q[1], undo_q[2], undo_q[3]);
+      if (args.file_out && (args.NeedsOpsinAdjust() || args.NeedsSetOpsin())) {
+        undo_rec.NoteOpsinRestore(opsin_spec_before,
+                                  jxltran::OpsinSpecOf(parsed.image.metadata));
       }
       if (args.set_frame_regions.set) {
         for (const auto& pr : args.set_frame_regions.pairs) {
@@ -4026,6 +4463,13 @@ int main(int argc, const char* argv[]) {
                                crop_h == input_sh_for_crop && crop_x == 0 &&
                                crop_y == 0;
         if (!crop_noop) {
+          if (keeps_jbrd && !g_running_undo_check) {
+            fprintf(stderr,
+                    "jxltran: warning: --crop with JPEG reconstruction data: "
+                    "decoders (libjxl) still reconstruct the original, "
+                    "uncropped JPEG from this file; add --strip=jbrd to drop "
+                    "it\n");
+          }
           if (args.file_out) {
             undo_rec.NoteCropApplied(input_sw_for_crop, input_sh_for_crop, crop_x,
                                      crop_y, crop_w, crop_h);
@@ -4038,44 +4482,36 @@ int main(int argc, const char* argv[]) {
       }
       const std::vector<size_t>* frame_sel =
           args.frames.set ? &args.frames.indices : nullptr;
-      if (args.GabOptionCount() > 0) {
-        if (args.file_out) {
-          if (args.gab_blur) {
-            undo_rec.NoteGabBlur(gab_args.amount);
-          } else if (args.gab_sharpen) {
-            undo_rec.NoteGabSharpen(gab_args.amount);
-          }
+      const bool any_loop_filter =
+          args.NeedsLoopFilter() || args.GabOptionCount() > 0 ||
+          args.NeedsEpfIters() || args.NeedsEpfAmpScale() ||
+          args.NeedsEpfUniformity();
+      if (args.file_out && any_loop_filter) {
+        undo_rec.CaptureLoopFilterBefore(parsed);
+      }
+      if (args.NeedsLoopFilter()) {
+        if (!jxltran::ApplySetLoopFilter(&parsed, args.loop_filter.changes,
+                                         frame_sel)) {
+          return false;
         }
-        if (!jxltran::ApplyGabArgs(&parsed, gab_args, frame_sel)) return false;
         wrote_anything = true;
       }
-      const bool any_epf = args.NeedsEpfIters() || args.NeedsEpfAmpScale() ||
-                           args.NeedsEpfUniformity();
-      uint32_t epf_mask = 0;
-      if (args.file_out && any_epf) {
-        undo_rec.CaptureRestorationBeforeEpfOps(parsed, frame_sel);
+      if (args.GabOptionCount() > 0) {
+        if (!jxltran::ApplyGabArgs(&parsed, gab_args, frame_sel)) return false;
+        wrote_anything = true;
       }
       if (args.NeedsEpfIters()) {
         if (!jxltran::ApplyEpfIters(&parsed, args.epf_iters.iters, frame_sel)) {
           return false;
         }
         wrote_anything = true;
-        if (args.file_out) {
-          epf_mask |= 1u;
-        }
       }
       if (args.NeedsEpfAmpScale()) {
         if (!jxltran::ApplyEpfAmplitudeScale(&parsed, args.epf_amp_scale.factor,
                                             frame_sel)) {
           return false;
         }
-        if (args.epf_amp_scale.factor != 1.f) {
-          wrote_anything = true;
-          if (args.file_out) {
-            epf_mask |= 2u;
-            undo_rec.NoteEpfAmplitudeScale(args.epf_amp_scale.factor);
-          }
-        }
+        if (args.epf_amp_scale.factor != 1.f) wrote_anything = true;
       }
       if (args.NeedsEpfUniformity()) {
         bool epf_u_changed = false;
@@ -4083,15 +4519,34 @@ int main(int argc, const char* argv[]) {
                                               frame_sel, &epf_u_changed)) {
           return false;
         }
-        if (epf_u_changed) {
+        if (epf_u_changed) wrote_anything = true;
+      }
+      if (args.file_out && any_loop_filter) {
+        undo_rec.FinalizeLoopFilterUndo(parsed);
+      }
+      if (args.NeedsLfSmoothing()) {
+        std::vector<size_t> lf_changed;
+        size_t lf_eligible = 0;
+        if (!jxltran::ApplyAdaptiveLfSmoothing(&parsed, args.lf_smoothing.on,
+                                               frame_sel, &lf_changed,
+                                               &lf_eligible)) {
+          return false;
+        }
+        // libjxl (0.11 and 0.12) then reconstructs different JPEG
+        // coefficients without any error. Allowed for decoder testing.
+        if (args.lf_smoothing.on && !lf_changed.empty() && keeps_jbrd) {
+          fprintf(stderr,
+                  "jxltran: warning: --set-lf-smoothing=on with JPEG "
+                  "reconstruction data: current decoders (libjxl) reconstruct "
+                  "a different JPEG from this file\n");
+        }
+        if (!lf_changed.empty()) {
           wrote_anything = true;
           if (args.file_out) {
-            epf_mask |= 4u;
+            undo_rec.NoteAdaptiveLfSmoothingChange(args.lf_smoothing.on,
+                                                   lf_changed, lf_eligible);
           }
         }
-      }
-      if (args.file_out && any_epf) {
-        undo_rec.FinalizeEpfRestorationUndo(epf_mask);
       }
       if (args.NeedsSplinesSet()) {
         jxltran::SplinesApplySummary spline_summary;
@@ -4135,23 +4590,48 @@ int main(int argc, const char* argv[]) {
           jxltran::ListLfDcQuantMulTargetFrames(parsed, m, frame_sel,
                                                 &lf_dc_splice);
         }
+        if (args.file_out) {
+          undo_rec.NoteLfDcQuantBefore(parsed, lf_dc_splice);
+        }
         if (!jxltran::ApplyLfDcQuantMul(&parsed, true, m, frame_sel)) {
           return false;
         }
-        if (args.file_out) {
-          undo_rec.NoteLfDcQuantMulForward(lf_dc_splice, m[0], m[1], m[2]);
+        wrote_anything = true;
+      }
+      if (args.NeedsSetLfDcQuant()) {
+        std::vector<size_t> lf_dc_frames;
+        for (size_t fi = 0; fi < parsed.frames.size(); ++fi) {
+          const uint32_t ft = parsed.frames[fi].frame.frame_type;
+          if ((ft == jxltran::kFrameTypeRegular ||
+               ft == jxltran::kFrameTypeSkipProgressive) &&
+              parsed.frames[fi].lf_global_dc_quant_parsed) {
+            lf_dc_frames.push_back(fi);
+          }
+        }
+        if (args.file_out) undo_rec.NoteLfDcQuantBefore(parsed, lf_dc_frames);
+        if (!jxltran::ApplySetLfDcQuant(&parsed, args.set_lf_dc_quant.changes,
+                                        frame_sel)) {
+          return false;
         }
         wrote_anything = true;
+      }
+      if (args.file_out &&
+          (args.NeedsLfDcQuantMul() || args.NeedsSetLfDcQuant())) {
+        undo_rec.FinalizeLfDcQuantUndo(parsed);
       }
       if (args.NeedsLfGlobalScale()) {
         if (args.file_out) {
           undo_rec.CaptureLfGlobalScaleBeforeApply(parsed, frame_sel,
                                                    args.lf_global_scale.value);
         }
-        if (!jxltran::ApplyLfGlobalScale(&parsed, true, args.lf_global_scale.value,
-                                         frame_sel)) {
+        if (!jxltran::ApplyLfGlobalScale(
+                &parsed, true, args.lf_global_scale.value, frame_sel,
+                args.lf_global_scale_unpad.set
+                    ? &args.lf_global_scale_unpad.pairs
+                    : nullptr)) {
           return false;
         }
+        if (args.file_out) undo_rec.NoteLfGlobalScaleAfterApply(parsed);
         wrote_anything = true;
       }
       if (args.group_order != jxltran::TocGroupOrderCli::kKeep) {
@@ -4200,16 +4680,17 @@ int main(int argc, const char* argv[]) {
         jxltran::KeepReorderUndoSpec keep_undo;
         if (!jxltran::ApplyKeepListedFrames(
                 &parsed, keep_order_sel, &keep_changed,
-                args.file_out ? &keep_undo : nullptr)) {
+                args.file_out ? &keep_undo : nullptr, !g_running_undo_check)) {
           return false;
         }
         if (args.file_out && !keep_undo.forward_order.empty()) {
-          undo_rec.NoteKeepReorder(std::move(keep_undo));
+          undo_rec.NoteKeepReorder(std::move(keep_undo),
+                                   parsed.image.metadata.num_extra);
         } else if (args.file_out && args.keep_listed_frames && keep_changed &&
                    keep_undo.forward_order.empty()) {
           undo_rec.SetCodestreamNotReversible(
-              "--keep-listed-frames: --check_reversible only supports a full "
-              "reorder (each codestream frame index kept exactly once)");
+              "--keep-listed-frames: frames were dropped (undo needs every "
+              "codestream frame kept at least once)");
         }
         if (keep_changed) wrote_anything = true;
         std::vector<jxltran::FrameBlendOverride> blend_ov =
@@ -4264,17 +4745,19 @@ int main(int argc, const char* argv[]) {
       if (args.NeedsKeepListedFrames() && !did_early_keep_for_blends) {
         bool keep_changed = false;
         jxltran::KeepReorderUndoSpec keep_undo;
-        if (!jxltran::ApplyKeepListedFrames(&parsed, keep_order_sel, &keep_changed,
-                                            args.file_out ? &keep_undo : nullptr)) {
+        if (!jxltran::ApplyKeepListedFrames(
+                &parsed, keep_order_sel, &keep_changed,
+                args.file_out ? &keep_undo : nullptr, !g_running_undo_check)) {
           return false;
         }
         if (args.file_out && !keep_undo.forward_order.empty()) {
-          undo_rec.NoteKeepReorder(std::move(keep_undo));
+          undo_rec.NoteKeepReorder(std::move(keep_undo),
+                                   parsed.image.metadata.num_extra);
         } else if (args.file_out && args.keep_listed_frames && keep_changed &&
                    keep_undo.forward_order.empty()) {
           undo_rec.SetCodestreamNotReversible(
-              "--keep-listed-frames: --check_reversible only supports a full "
-              "reorder (each codestream frame index kept exactly once)");
+              "--keep-listed-frames: frames were dropped (undo needs every "
+              "codestream frame kept at least once)");
         }
         if (keep_changed) wrote_anything = true;
       }
@@ -4296,6 +4779,21 @@ int main(int argc, const char* argv[]) {
       if (!wrote_anything) {
         return true;
       }
+      if (args.file_out) {
+        undo_rec.NoteHiddenBlendSources(frame_headers_before, canvas_w_before,
+                                        canvas_h_before, parsed);
+      }
+      // Edits expand packed image metadata. When this run changed it and it is
+      // back at the defaults (e.g. an undo), pack it as libjxl would, so the
+      // original bytes come back. Untouched metadata is left as it was.
+      if (!parsed.image.metadata.all_default &&
+          !jxltran::ImageMetadataBitsEqual(metadata_before,
+                                           parsed.image.metadata) &&
+          jxltran::ImageMetadataEqualsAllDefault(parsed.image.metadata)) {
+        parsed.image.metadata.all_default = true;
+      }
+      orientation_out = parsed.image.metadata.orientation;
+      if (orientation_out < 1 || orientation_out > 8) orientation_out = 1;
       std::vector<uint8_t> out;
       if (!jxltran::WriteCodestream(parsed, orig_bytes, &out)) return false;
       if (args.file_out) {
@@ -4306,15 +4804,47 @@ int main(int argc, const char* argv[]) {
       return true;
     };
 
-    auto replace_codestream_boxes = [&](std::vector<uint8_t> cs) {
-      ReplaceCodestreamInBoxes(&boxes, std::move(cs));
-    };
-
     if (is_container) {
       std::vector<uint8_t> cs;
       if (!jxltran::ReassembleCodestream(boxes, &cs)) return 1;
+      const std::vector<uint8_t> cs_before = cs;
       if (!transform_codestream(&cs)) return 1;
-      replace_codestream_boxes(std::move(cs));
+      ReplaceCodestreamInBoxes(&boxes, cs_before, std::move(cs));
+      // A recompressed JPEG carries its orientation in Exif too: keep the
+      // JPEG that decoders reconstruct consistent with the codestream.
+      if (keeps_jbrd && orientation_out != orientation_in) {
+        bool brob_exact = true;
+        const jxltran::JpegExifSync sync =
+            jxltran::SyncJpegReconstructionOrientation(&boxes, orientation_out,
+                                                       &brob_exact);
+        const bool quiet = g_running_undo_check;
+        if (sync == jxltran::JpegExifSync::kUpdated && !brob_exact && !quiet) {
+          fprintf(stderr,
+                  "jxltran: note: Exif orientation updated; its brob box was "
+                  "recompressed with different settings than the input's, so "
+                  "its bytes differ (content is exact)\n");
+        } else if (sync == jxltran::JpegExifSync::kNoExif && !quiet) {
+          fprintf(stderr,
+                  "jxltran: warning: the new orientation only applies to the "
+                  "JXL image, not to the JPEG reconstructed from it: that JPEG "
+                  "has no Exif to update, so it keeps orientation 1 (adding "
+                  "Exif to jbrd is not supported); add --strip=jbrd to drop "
+                  "JPEG reconstruction\n");
+        } else if (sync == jxltran::JpegExifSync::kNeedsBrotli && !quiet) {
+          fprintf(stderr,
+                  "jxltran: warning: the new orientation only applies to the "
+                  "JXL image, not to the JPEG reconstructed from it: its Exif "
+                  "is Brotli-compressed (brob) and this jxltran has no "
+                  "brotli, so it keeps orientation %u\n",
+                  orientation_in);
+        } else if (sync == jxltran::JpegExifSync::kFailed && !quiet) {
+          fprintf(stderr,
+                  "jxltran: warning: the new orientation only applies to the "
+                  "JXL image, not to the JPEG reconstructed from it: its Exif "
+                  "could not be updated, so it keeps orientation %u\n",
+                  orientation_in);
+        }
+      }
     } else {
       if (!transform_codestream(&codestream)) return 1;
     }
@@ -4363,6 +4893,12 @@ int main(int argc, const char* argv[]) {
       for (const auto& box : boxes) {
         jxltran::SerializeBox(box, &output);
       }
+      if (input_last_box_to_eof && !boxes.empty() &&
+          memcmp(boxes.back().type, input_last_box_type, 4) == 0 &&
+          8 + boxes.back().data.size() <= 0xFFFFFFFFu) {
+        const size_t off = output.size() - 8 - boxes.back().data.size();
+        output[off] = output[off + 1] = output[off + 2] = output[off + 3] = 0;
+      }
     } else {
       // Wrap bare codestream in a minimal container.
       jxltran::WriteJxlSignatureBox(&output);
@@ -4376,40 +4912,65 @@ int main(int argc, const char* argv[]) {
 
   if (!WriteFile(args.file_out, output)) return 1;
 
-  if (args.file_out) {
+  if (args.file_out && !g_running_undo_check) {
     std::string undo_line;
-    if (undo_rec.BuildUndoCommandLine(argv[0], args.file_out,
-                                      "INPUT_RESTORED.jxl", &undo_line)) {
-      PrintReversibleUndoLine(undo_line);
-    }
+    const bool have_undo = undo_rec.BuildUndoCommandLine(
+        argv[0], args.file_out, "INPUT_RESTORED.jxl", &undo_line);
+    if (have_undo) PrintReversibleUndoLine(undo_line);
+    // Nothing changed in the codestream: undoing is a plain pass.
+    const bool identity = !have_undo && undo_rec.box_pipeline_reversible() &&
+                          undo_rec.codestream_undo_supported() &&
+                          !undo_rec.has_any_step();
     if (args.check_reversible) {
-      if (!undo_rec.box_pipeline_reversible() ||
-          !undo_rec.codestream_undo_supported()) {
+      if (!have_undo && !identity) {
         printf("reversible_check: not_reversible\n");
       } else {
-        std::vector<uint8_t> out_cs;
-        const bool out_cont =
-            jxltran::IsJxlContainer(output.data(), output.size());
-        if (out_cont) {
-          std::vector<jxltran::JxlBox> out_boxes;
-          if (!jxltran::ParseBoxes(output.data(), output.size(), &out_boxes)) {
-            return 1;
+        // Run exactly the command just printed, as the user would, and compare
+        // what it restores with the input.
+        const std::string restored_path =
+            std::string(args.file_out) + ".undo-check.jxl";
+        std::vector<std::string> words;
+        bool split_ok = true;
+        if (have_undo) {
+          std::string check_line;
+          undo_rec.BuildUndoCommandLine(argv[0], args.file_out,
+                                        restored_path.c_str(), &check_line);
+          split_ok = SplitShellCommand(check_line, &words);
+        } else {
+          words = {argv[0], args.file_out, restored_path};
+        }
+        bool same = false;
+        if (split_ok) {
+          std::vector<const char*> nested_argv;
+          for (const std::string& w : words) nested_argv.push_back(w.c_str());
+          nested_argv.push_back(nullptr);
+          g_running_undo_check = true;
+          const int rc = RunJxltran(static_cast<int>(words.size()),
+                                    nested_argv.data());
+          g_running_undo_check = false;
+          std::vector<uint8_t> restored;
+          if (rc == 0 && ReadFile(restored_path.c_str(), &restored)) {
+            std::vector<uint8_t> restored_cs;
+            std::vector<jxltran::JxlBox> rboxes;
+            if (jxltran::IsJxlContainer(restored.data(), restored.size())) {
+              same = jxltran::ParseBoxes(restored.data(), restored.size(),
+                                         &rboxes) &&
+                     jxltran::ReassembleCodestream(rboxes, &restored_cs) &&
+                     restored_cs == codestream_before_transform;
+            } else {
+              same = restored == codestream_before_transform;
+            }
+            // Metadata (Exif, jbrd, ...) must come back as well.
+            same = same && MetadataBoxContents(rboxes) ==
+                               MetadataBoxContents(input_boxes);
+            if (same && restored != input) {
+              printf("reversible_note: content restored, but the file is not "
+                     "byte-identical to the input\n");
+            }
           }
-          if (!jxltran::ReassembleCodestream(out_boxes, &out_cs)) return 1;
-        } else {
-          out_cs = output;
         }
-        const jxltran::ReversibleCheckStatus st =
-            undo_rec.VerifyRoundtripCodestream(codestream_before_transform,
-                                               out_cs);
-        if (st == jxltran::ReversibleCheckStatus::kOk) {
-          printf("reversible_check: ok\n");
-        } else if (st ==
-                   jxltran::ReversibleCheckStatus::kNotReversibleSkipped) {
-          printf("reversible_check: not_reversible\n");
-        } else {
-          printf("reversible_check: mismatch\n");
-        }
+        remove(restored_path.c_str());
+        printf("reversible_check: %s\n", same ? "ok" : "mismatch");
       }
     }
   }
