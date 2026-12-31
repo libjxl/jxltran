@@ -1059,7 +1059,8 @@ bool ReadFrameTOC(BitReader& br, const FrameHeader& fh,
     std::vector<uint32_t> sizes;
     std::vector<uint32_t> perm;
     if (!ReadFullToc(jr, n, &total, &sizes, &perm,
-                      fu != nullptr ? &fu->toc_bits_before_sizes : nullptr)) {
+                      fu != nullptr ? &fu->toc_bits_before_sizes : nullptr,
+                      fu != nullptr ? &fu->toc_perm_end_bits : nullptr)) {
       return false;
     }
     toc_bits = jr.pos() - toc_p;

@@ -986,15 +986,17 @@ bool WriteCodestream(const ParsedCodestream& cs, const uint8_t* original,
                   "changed)\n");
           return false;
         }
-      } else if (fu.toc_bits_before_sizes > 1 && toc_phase == phase_in &&
-                 fu.toc_bits_before_sizes <= fu.toc_bit_length &&
+      } else if (fu.toc_perm_end_bits > 1 &&
+                 fu.toc_perm_end_bits <= fu.toc_bit_length &&
                  fu.toc_perm == fu.toc_perm_parsed &&
                  fu.toc_decoded_sizes.size() == fu.toc_perm.size()) {
-        // Unchanged permutation, only section sizes differ: keep the
-        // encoder's permutation bits (and their byte padding) verbatim, since
+        // Unchanged permutation (only section sizes or the bit phase
+        // differ): keep the encoder's permutation bits verbatim, since
         // re-encoding its entropy stream need not reproduce the same bytes.
+        // The entropy stream has no internal alignment, so any phase works.
         bw.AppendBitsRange(original, frame_bit_base + toc_rel,
-                           fu.toc_bits_before_sizes);
+                           fu.toc_perm_end_bits);
+        bw.ZeroPadToByte();
         if (!WriteTocSizeList(bw, fu.toc_decoded_sizes)) return false;
       } else {
         if (!WriteDecodedTocFromFuLogicalAtStreamPerm(

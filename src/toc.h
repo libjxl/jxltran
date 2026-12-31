@@ -30,7 +30,8 @@ class BitWriter;
 bool ReadFullToc(BitReader& br, size_t toc_entries, uint64_t* total,
                  std::vector<uint32_t>* sizes_opt,
                  std::vector<uint32_t>* perm_opt,
-                 size_t* bits_before_sizes_out = nullptr);
+                 size_t* bits_before_sizes_out,
+                 size_t* perm_end_bits_out = nullptr);
 
 // Like ReadFullToc with no size/permutation vectors (only |*total|).
 bool ReadToc(BitReader& br, size_t toc_entries, uint64_t* total);

@@ -260,7 +260,8 @@ static bool BuildTocPermHybridToks(size_t toc_size,
 bool ReadFullToc(BitReader& br, size_t toc_entries, uint64_t* total,
                  std::vector<uint32_t>* sizes_opt,
                  std::vector<uint32_t>* perm_opt,
-                 size_t* bits_before_sizes_out) {
+                 size_t* bits_before_sizes_out,
+                 size_t* perm_end_bits_out) {
   *total = 0;
   if (toc_entries == 0 || toc_entries > 65536) return false;
 
@@ -282,6 +283,7 @@ bool ReadFullToc(BitReader& br, size_t toc_entries, uint64_t* total,
       perm_opt->clear();
     }
   }
+  if (perm_end_bits_out != nullptr) *perm_end_bits_out = br.pos() - read_start;
   if (!JumpToByteBoundary(br)) return false;
   TraceReadField(br.pos(), "read.toc.after_perm_pad", "(byte-aligned)");
   if (bits_before_sizes_out != nullptr) {
