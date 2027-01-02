@@ -31,12 +31,18 @@ struct OpsinAdjustParams {
   float temperature = 0.f;
   // Tint: green (positive) vs magenta (negative), roughly −100..100.
   float tint = 0.f;
-  // Hue −100..100 → h∈[−1,1] → ±90° rotation of decoder linear RGB about Rec. 709
-  // luma (HSL/HSV-like; still one 3×3 left factor on the inverse opsin matrix).
+  // Hue −100..100 → h∈[−1,1] → ±120° rotation of decoder linear RGB about the
+  // grey axis, keeping linear Rec. 709 luminance (HSL/HSV-like; still one 3×3
+  // left factor on the inverse opsin matrix).
   float hue = 0.f;
-  // When false (default): left-multiply M by 2^ev · R(h) · D_tint(u) · D_temp(t)
+  // Saturation S >= 0 (neutral at 1): RGB' = Yl + S (RGB - Yl) about Rec. 709
+  // linear luminance Yl; S = 0 gives exact greyscale.
+  float saturation = 1.f;
+  // When false (default): left-multiply M by
+  // 2^ev · Sat(S) · R(h) · D_tint(u) · D_temp(t)
   // (same order as libjxl-style sliders). When true: left-multiply by the exact
-  // inverse of that transform using the same ev/temperature/tint/hue magnitudes
+  // inverse of that transform using the same ev/temperature/tint/hue/saturation
+  // magnitudes
   // (used by --check_reversible undo; temperature/tint are not inverted by sign).
   bool undo_inverse = false;
   // Additive opsin bias tweak (XYB); range enforced by CLI (±0.003 on X/Y, ±0.03 on B).

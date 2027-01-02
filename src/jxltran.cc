@@ -919,15 +919,32 @@ struct SaturationArg {
 static bool ParseSaturationOpt(const char* s, SaturationArg* out) {
   char* end = nullptr;
   const double v = std::strtod(s, &end);
-  if (end == s || *end != '\0' || !std::isfinite(v) || v <= 0.0) {
+  if (end == s || *end != '\0' || !std::isfinite(v) || v < 0.0) {
     fprintf(stderr,
-            "jxltran: --saturation expects a positive finite float (1 = "
-            "unchanged, 0.5 = half, 2 = double), got '%s'\n",
+            "jxltran: --saturation expects a non-negative finite float (1 = "
+            "unchanged, 0 = greyscale, 0.5 = half, 2 = double), got '%s'\n",
             s);
     return false;
   }
   out->set = true;
   out->value = static_cast<float>(v);
+  return true;
+}
+
+enum class SaturationMethod { kAuto, kOpsin, kDequant };
+
+static bool ParseSaturationMethodOpt(const char* s, SaturationMethod* out) {
+  if (std::strcmp(s, "opsin") == 0) {
+    *out = SaturationMethod::kOpsin;
+  } else if (std::strcmp(s, "dequant") == 0) {
+    *out = SaturationMethod::kDequant;
+  } else {
+    fprintf(stderr,
+            "jxltran: --saturation-method expects 'opsin' or 'dequant', got "
+            "'%s'\n",
+            s);
+    return false;
+  }
   return true;
 }
 
@@ -2439,6 +2456,7 @@ struct Args {
   SetLfDcQuantArg set_lf_dc_quant;
   LfGlobalScaleArg lf_global_scale;
   SaturationArg saturation;
+  SaturationMethod saturation_method = SaturationMethod::kAuto;
   SetQmScaleArg set_qm_scale;
   SetLfChanCorrArg set_lf_chan_corr;
   EpfItersArg epf_iters;
@@ -2789,9 +2807,10 @@ struct Args {
         &opsin_tint, ParseOpsinTintOpt);
     cmdline->AddOptionValue(
         '\0', "opsin-hue", "T",
-        "XYB only: HSL-like hue shift: rotate decoder linear RGB about Rec. 709 "
-        "luma,\n"
-        "    −100..+100 maps to −90°..+90° (avoids ±180° ambiguity).",
+        "XYB only: HSL-like hue shift: rotate decoder linear RGB about the "
+        "grey axis,\n"
+        "    keeping Rec. 709 luminance (greys stay grey); −100..+100 maps to "
+        "−120°..+120°.",
         &opsin_hue, ParseOpsinHueOpt);
     cmdline->AddOptionValue(
         '\0', "opsin-bias-x", "B",
@@ -3119,14 +3138,25 @@ struct Args {
         ParseLfGlobalScaleUnpadArg, 2);
     cmdline->AddOptionValue(
         '\0', "saturation", "S",
-        "Scale the colour saturation of VarDCT frames by S (header and "
-        "LF-global fields only; no coefficient changes, exact undo).\n"
+        "Scale the colour saturation by S (header fields only; no "
+        "coefficient changes, exact undo). XYB images: via the inverse opsin "
+        "matrix (see --saturation-method). Otherwise, or with "
+        "--saturation-method=dequant, VarDCT frames only:\n"
         "LF: m_x_lf and m_b_lf x S (as --lf-dc-quant-mul=S,1,S). XYB HF: "
         "x_qm_scale / b_qm_scale step by k (factor 0.8^k, k = log(S)/log(0.8) "
         "rounded towards zero, clamped to 0..7), with the chroma-from-luma "
         "factors scaled along. The effective factors are printed. Modular "
         "frames are skipped; recompressed JPEGs only get the LF part.",
         &saturation, ParseSaturationOpt);
+    cmdline->AddOptionValue(
+        '\0', "saturation-method", "opsin|dequant",
+        "How --saturation is applied. 'opsin' (default for XYB images): "
+        "left-multiply the inverse opsin matrix in the image header by a "
+        "saturation matrix about linear Rec. 709 luminance; exact per pixel, "
+        "all frames, VarDCT and Modular, 0 <= S <= 8 (0 = greyscale). "
+        "'dequant' (default otherwise, and with --frames): the chroma "
+        "dequantization method described above.",
+        &saturation_method, ParseSaturationMethodOpt);
     cmdline->AddOptionValue(
         '\0', "set-qm-scale", "X/B|FRAME:X/B[,...]",
         "Set x_qm_scale and b_qm_scale (0..7) in the frame header of XYB "
@@ -4034,10 +4064,19 @@ static int RunJxltran(int argc, const char* argv[]) {
             "jxltran: --check_reversible requires an OUTPUT file argument\n");
     return 1;
   }
-  if (args.opsin_inverse && !args.NeedsOpsinSliderArgs()) {
+  if (args.opsin_inverse && !args.NeedsOpsinSliderArgs() &&
+      !(args.saturation.set &&
+        args.saturation_method != SaturationMethod::kDequant)) {
     fprintf(stderr,
             "jxltran: --opsin-inverse requires at least one of --opsin-exposure, "
-            "--opsin-temperature, --opsin-tint, --opsin-hue\n");
+            "--opsin-temperature, --opsin-tint, --opsin-hue, --saturation\n");
+    return 1;
+  }
+  if (args.saturation.set &&
+      args.saturation_method == SaturationMethod::kOpsin && args.frames.set) {
+    fprintf(stderr,
+            "jxltran: --saturation-method=opsin changes the image header, so it "
+            "applies to all frames; it cannot be combined with --frames\n");
     return 1;
   }
 
@@ -4514,11 +4553,31 @@ static int RunJxltran(int argc, const char* argv[]) {
               args.tps.set, args.intensity_target.set);
         }
       }
+      // --saturation: opsin matrix for XYB (all frames), dequantization
+      // otherwise (and when restricted to --frames).
+      const bool sat_opsin =
+          args.NeedsSaturation() &&
+          (args.saturation_method == SaturationMethod::kOpsin ||
+           (args.saturation_method == SaturationMethod::kAuto &&
+            parsed.image.metadata.xyb_encoded && !args.frames.set));
+      const bool sat_dequant = args.NeedsSaturation() && !sat_opsin;
+      if (sat_dequant && !parsed.image.metadata.xyb_encoded &&
+          std::none_of(parsed.frames.begin(), parsed.frames.end(),
+                       [](const jxltran::FramedUnit& fu) {
+                         return fu.frame.encoding == jxltran::kFrameEncVarDCT;
+                       })) {
+        fprintf(stderr,
+                "jxltran: --saturation: not supported for non-XYB Modular "
+                "images (e.g. lossless RGB): the numbers are the image, there "
+                "is no colour transform or dequantization to adjust\n");
+        return false;
+      }
       const std::string opsin_spec_before =
           jxltran::OpsinSpecOf(parsed.image.metadata);
-      if (args.NeedsOpsinAdjust()) {
+      if (args.NeedsOpsinAdjust() || sat_opsin) {
         jxltran::OpsinAdjustParams oa;
         oa.undo_inverse = args.opsin_inverse;
+        if (sat_opsin) oa.saturation = args.saturation.value;
         if (args.opsin_exposure.set) oa.exposure_ev = args.opsin_exposure.value;
         if (args.opsin_temperature.set) {
           oa.temperature = args.opsin_temperature.value;
@@ -4558,12 +4617,20 @@ static int RunJxltran(int argc, const char* argv[]) {
           return false;
         }
         if (opsin_changed) wrote_anything = true;
+        if (sat_opsin && !g_running_undo_check) {
+          fprintf(stderr, "jxltran: saturation: opsin matrix x%g%s\n",
+                  static_cast<double>(args.saturation.value),
+                  opsin_changed || std::fabs(args.saturation.value - 1.f) < 1e-6f
+                      ? ""
+                      : " (too small to change the F16 matrix)");
+        }
       }
       if (args.NeedsSetOpsin()) {
         if (!jxltran::ApplySetOpsin(&parsed, args.set_opsin)) return false;
         wrote_anything = true;
       }
-      if (args.file_out && (args.NeedsOpsinAdjust() || args.NeedsSetOpsin())) {
+      if (args.file_out &&
+          (args.NeedsOpsinAdjust() || sat_opsin || args.NeedsSetOpsin())) {
         undo_rec.NoteOpsinRestore(opsin_spec_before,
                                   jxltran::OpsinSpecOf(parsed.image.metadata));
       }
@@ -4753,12 +4820,13 @@ static int RunJxltran(int argc, const char* argv[]) {
         }
         wrote_anything = true;
       }
-      if (args.file_out && (args.NeedsSaturation() || args.NeedsSetQmScale() ||
-                            args.NeedsSetLfChanCorr() ||
-                            args.NeedsLfGlobalScale())) {
+      const bool quant_region_edit = sat_dequant || args.NeedsSetQmScale() ||
+                                     args.NeedsSetLfChanCorr() ||
+                                     args.NeedsLfGlobalScale();
+      if (args.file_out && quant_region_edit) {
         undo_rec.NoteQuantRegionBefore(parsed);
       }
-      if (args.NeedsSaturation()) {
+      if (sat_dequant) {
         if (args.file_out) {
           std::vector<size_t> lf_dc_frames;
           for (size_t fi = 0; fi < parsed.frames.size(); ++fi) {
@@ -4822,12 +4890,12 @@ static int RunJxltran(int argc, const char* argv[]) {
         wrote_anything = true;
       }
       if (args.file_out && (args.NeedsLfDcQuantMul() ||
-                            args.NeedsSetLfDcQuant() || args.NeedsSaturation())) {
+                            args.NeedsSetLfDcQuant() || sat_dequant)) {
         undo_rec.FinalizeLfDcQuantUndo(parsed);
       }
       // libjxl reconstructs the JPEG from jbrd + the coefficients, which these
       // edits do not touch: the JPEG keeps its colours.
-      if ((args.NeedsLfDcQuantMul() || args.NeedsSaturation()) && keeps_jbrd &&
+      if ((args.NeedsLfDcQuantMul() || sat_dequant) && keeps_jbrd &&
           !g_running_undo_check &&
           std::any_of(parsed.frames.begin(), parsed.frames.end(),
                       [](const jxltran::FramedUnit& fu) {
@@ -4856,7 +4924,7 @@ static int RunJxltran(int argc, const char* argv[]) {
                                        args.lf_global_scale_unpad.pairs)) {
         return false;
       }
-      if (args.file_out && args.NeedsLfQuantRegionEdit()) {
+      if (args.file_out && quant_region_edit) {
         undo_rec.FinalizeQuantRegionUndo(parsed);
       }
       if (args.group_order != jxltran::TocGroupOrderCli::kKeep) {

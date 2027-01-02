@@ -50,25 +50,48 @@ void Mat3Mul(const float A[9], const float B[9], float C[9]) {
   }
 }
 
-// Rodrigues rotation about Rec. 709 luma: R = I + sin(θ) K + (1−cos(θ)) K² with
-// K v = k × v. Preserves linear Rec. 709 luma; closer to an HSL/HSV hue nudge
-// than rotating in the R–B plane with G fixed.
-void FillRec709LumaHueRotationMatrix(float radians, float R[9]) {
+// Hue rotation that keeps greys grey and linear Rec. 709 luminance:
+//   H = 1 w^T + (R - k k^T) (I - 1 w^T)
+// with w the luma weights, k = w / |w| and R the Rodrigues rotation about k
+// (R = I + sin(θ) K + (1−cos(θ)) K², K v = k × v). 1 w^T projects onto the grey
+// axis along the constant-luminance plane w⊥; on that plane H acts as R. So
+// H 1 = 1, w^T H = w^T, H(a) H(b) = H(a + b) (inverse: H(−θ)), and H commutes
+// with the saturation matrix (identity on grey, scaling on w⊥).
+void FillRec709LumaHueRotationMatrix(float radians, float H[9]) {
   const float invl =
       1.f / std::sqrt(k709Lr * k709Lr + k709Lg * k709Lg + k709Lb * k709Lb);
-  const float kx = k709Lr * invl;
-  const float ky = k709Lg * invl;
-  const float kz = k709Lb * invl;
+  const float k[3] = {k709Lr * invl, k709Lg * invl, k709Lb * invl};
+  const float w[3] = {k709Lr, k709Lg, k709Lb};
   const float K[9] = {
-      0.f, -kz, ky, kz, 0.f, -kx, -ky, kx, 0.f,
+      0.f, -k[2], k[1], k[2], 0.f, -k[0], -k[1], k[0], 0.f,
   };
   float K2[9];
   Mat3Mul(K, K, K2);
   const float st = std::sin(radians);
   const float omct = 1.f - std::cos(radians);
-  for (int i = 0; i < 9; ++i) {
-    const float id = (i == 0 || i == 4 || i == 8) ? 1.f : 0.f;
-    R[i] = id + st * K[i] + omct * K2[i];
+  float X[9];  // R - k k^T
+  float Q[9];  // I - 1 w^T
+  for (int j = 0; j < 3; ++j) {
+    for (int i = 0; i < 3; ++i) {
+      const float id = (i == j) ? 1.f : 0.f;
+      X[j * 3 + i] = id + st * K[j * 3 + i] + omct * K2[j * 3 + i] - k[j] * k[i];
+      Q[j * 3 + i] = id - w[i];
+    }
+  }
+  Mat3Mul(X, Q, H);
+  for (int j = 0; j < 3; ++j) {
+    for (int i = 0; i < 3; ++i) H[j * 3 + i] += w[i];
+  }
+}
+
+// Sat(S) = S I + (1 - S) 1 w^T with w the Rec. 709 luma weights: scales the
+// distance to the grey axis, keeps linear Rec. 709 luminance. Sat(S)^-1 = Sat(1/S).
+void FillRec709SaturationMatrix(float s, float Sm[9]) {
+  const float w[3] = {k709Lr, k709Lg, k709Lb};
+  for (int j = 0; j < 3; ++j) {
+    for (int i = 0; i < 3; ++i) {
+      Sm[j * 3 + i] = (j == i ? s : 0.f) + (1.f - s) * w[i];
+    }
   }
 }
 
@@ -103,7 +126,8 @@ bool ApplyOpsinAdjust(ParsedCodestream* cs, const OpsinAdjustParams& params,
       params.quant_bias_delta[2].set || params.quant_bias_delta[3].set;
   const bool any_slider = std::abs(params.exposure_ev) >= kEps ||
                           std::abs(params.temperature) >= kEps ||
-                          std::abs(params.tint) >= kEps || std::abs(params.hue) >= kEps;
+                          std::abs(params.tint) >= kEps || std::abs(params.hue) >= kEps ||
+                          std::abs(params.saturation - 1.f) >= kEps;
   if (!any_slider && !any_bias && !any_quant) {
     return true;
   }
@@ -149,13 +173,29 @@ bool ApplyOpsinAdjust(ParsedCodestream* cs, const OpsinAdjustParams& params,
   if (params.undo_inverse && !any_slider) {
     fprintf(stderr,
             "jxltran: --opsin-inverse requires at least one of --opsin-exposure, "
-            "--opsin-temperature, --opsin-tint, --opsin-hue\n");
+            "--opsin-temperature, --opsin-tint, --opsin-hue, --saturation\n");
+    return false;
+  }
+  constexpr float kMaxSaturation = 8.f;
+  const float sat = params.saturation;
+  const bool any_sat = std::abs(sat - 1.f) >= kEps;
+  if (!std::isfinite(sat) || sat < 0.f || sat > kMaxSaturation) {
+    fprintf(stderr,
+            "jxltran: --saturation: opsin method needs 0 <= S <= %g, got %g\n",
+            static_cast<double>(kMaxSaturation), static_cast<double>(sat));
+    return false;
+  }
+  if (params.undo_inverse && any_sat && sat < 1e-3f) {
+    fprintf(stderr,
+            "jxltran: --opsin-inverse: saturation %g has no inverse (greyscale "
+            "loses the colours); use the --set-opsin undo instead\n",
+            static_cast<double>(sat));
     return false;
   }
 
   const float t = params.temperature / 100.f;
   const float u = params.tint / 100.f;
-  // Hue slider −100..+100 → h ∈ [−1,1] → ±90° rotation (see kHueSliderRadiansPerUnit).
+  // Hue slider −100..+100 → h ∈ [−1,1] → ±120° rotation (see kHueSliderRadiansPerUnit).
   const float h = params.hue / 100.f;
   if (any_slider || params.undo_inverse) {
     if (!(std::isfinite(t) && std::abs(t) <= 1.f) ||
@@ -204,9 +244,10 @@ bool ApplyOpsinAdjust(ParsedCodestream* cs, const OpsinAdjustParams& params,
   }
 
   if (params.undo_inverse && any_slider) {
-    // Forward transform is M' = 2^ev · R(h) · D_tint(u) · D_temp(t) · M.
-    // R(h) rotates linear RGB about Rec. 709 luma (HSL-like hue). Undo:
-    // M = inv(D_temp(t)) · inv(D_tint(u)) · inv(R(h)) · 2^{-ev} · M'.
+    // Forward transform is M' = 2^ev · Sat(S) · R(h) · D_tint(u) · D_temp(t) · M.
+    // R(h) rotates linear RGB about the grey axis, keeping Rec. 709
+    // luminance (HSL-like hue). Undo:
+    // M = inv(D_temp(t)) · inv(D_tint(u)) · inv(R(h)) · Sat(1/S) · 2^{-ev} · M'.
     // Negating t/u/h in the forward matrices is *not* the inverse (diagonal WB
     // factors are not involutions in that sense).
     float W[9];
@@ -215,6 +256,12 @@ bool ApplyOpsinAdjust(ParsedCodestream* cs, const OpsinAdjustParams& params,
     const float ev = params.exposure_ev;
     if (std::abs(ev) > kEps) {
       Mat3Scale(std::pow(2.f, -ev), W, tmp);
+      std::memcpy(W, tmp, sizeof(W));
+    }
+    if (any_sat) {
+      float s_inv[9];
+      FillRec709SaturationMatrix(1.f / sat, s_inv);
+      Mat3Mul(s_inv, W, tmp);
       std::memcpy(W, tmp, sizeof(W));
     }
     if (std::abs(h) > kEps) {
@@ -265,6 +312,12 @@ bool ApplyOpsinAdjust(ParsedCodestream* cs, const OpsinAdjustParams& params,
     Mat3Mul(d_temp, M, A);
     Mat3Mul(d_tint, A, B);
     Mat3Mul(r_hue, B, A);
+    if (any_sat) {
+      float s_mat[9];
+      FillRec709SaturationMatrix(sat, s_mat);
+      Mat3Mul(s_mat, A, B);
+      std::memcpy(A, B, sizeof(A));
+    }
     const float exp_scale = std::pow(2.f, params.exposure_ev);
     Mat3Scale(exp_scale, A, M);
     if (!FloatFinite9(M)) {

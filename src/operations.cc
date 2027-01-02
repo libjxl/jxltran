@@ -2667,7 +2667,9 @@ bool ApplySaturation(ParsedCodestream* cs, float s,
   static const char kOpt[] = "--saturation";
   *report = SaturationReport();
   if (!std::isfinite(s) || s <= 0.f) {
-    fprintf(stderr, "jxltran: %s: factor must be a positive finite float\n",
+    fprintf(stderr,
+            "jxltran: %s: the dequantization method needs a positive finite "
+            "factor (S = 0, greyscale, needs the opsin method: XYB images)\n",
             kOpt);
     return false;
   }
