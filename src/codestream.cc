@@ -768,9 +768,11 @@ bool ReadCodestream(const uint8_t* data, size_t size, ParsedCodestream* out) {
     }
 
     {
+      // Reference-only frames have the same LF-global layout; parsing it lets
+      // undo commands restore their noise / LF dequantization / splines when a
+      // frame type change on the same pass turns them back into regular frames.
       const uint32_t ftj = fu.frame.frame_type;
-      if ((ftj == kFrameTypeRegular || ftj == kFrameTypeSkipProgressive) &&
-          fu.body_bit_length != 0) {
+      if (ftj != kFrameTypeLF && fu.body_bit_length != 0) {
         size_t sec0_off = 0;
         uint32_t s0 = 0;
         if (Section0BodySpan(fu, &sec0_off, &s0) && s0 != 0) {

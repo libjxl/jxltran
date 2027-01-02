@@ -4572,6 +4572,38 @@ static int RunJxltran(int argc, const char* argv[]) {
                 "is no colour transform or dequantization to adjust\n");
         return false;
       }
+      // --set-frame-types in two steps, mirrored: turning a reference-only
+      // frame into a regular / skip-progressive one happens before the per-frame
+      // edits below (which only touch such frames), every other type change
+      // after them. So an undo, which restores the frame types with the same
+      // pipeline, gets its frames back before it restores their loop filter,
+      // photon noise, LF dequantization, region or group order.
+      std::vector<jxltran::FrameTypeChange> frame_types_early;
+      std::vector<jxltran::FrameTypeChange> frame_types_late;
+      if (args.NeedsSetFrameTypes()) {
+        for (const auto& ch : args.set_frame_types.pairs) {
+          const bool to_regular =
+              ch.frame_index < parsed.frames.size() &&
+              parsed.frames[ch.frame_index].frame.frame_type ==
+                  jxltran::kFrameTypeReferenceOnly &&
+              (ch.new_type == jxltran::kFrameTypeRegular ||
+               ch.new_type == jxltran::kFrameTypeSkipProgressive);
+          (to_regular ? frame_types_early : frame_types_late).push_back(ch);
+        }
+      }
+      const auto apply_frame_types =
+          [&](const std::vector<jxltran::FrameTypeChange>& changes) {
+            if (changes.empty()) return true;
+            if (args.file_out) {
+              for (const auto& ch : changes) {
+                undo_rec.NoteFrameTypeBeforeChange(parsed, ch.frame_index);
+              }
+            }
+            if (!jxltran::ApplySetFrameTypes(&parsed, changes)) return false;
+            wrote_anything = true;
+            return true;
+          };
+      if (!apply_frame_types(frame_types_early)) return false;
       const std::string opsin_spec_before =
           jxltran::OpsinSpecOf(parsed.image.metadata);
       if (args.NeedsOpsinAdjust() || sat_opsin) {
@@ -4946,14 +4978,7 @@ static int RunJxltran(int argc, const char* argv[]) {
       // Before --keep-listed-frames, so indices address input frames and a
       // retyped frame can legally become the last kept one.
       if (args.NeedsSetFrameTypes()) {
-        if (args.file_out) {
-          for (const auto& ch : args.set_frame_types.pairs) {
-            undo_rec.NoteFrameTypeBeforeChange(parsed, ch.frame_index);
-          }
-        }
-        if (!jxltran::ApplySetFrameTypes(&parsed, args.set_frame_types.pairs)) {
-          return false;
-        }
+        if (!apply_frame_types(frame_types_late)) return false;
         if (args.file_out && args.NeedsKeepListedFrames()) {
           undo_rec.SetCodestreamNotReversible(
               "--set-frame-types with --keep-listed-frames: undo frame "
@@ -5216,6 +5241,12 @@ static int RunJxltran(int argc, const char* argv[]) {
                           !undo_rec.has_any_step();
     if (args.check_reversible) {
       if (!have_undo && !identity) {
+        const char* why = undo_rec.block_reason() != nullptr
+                              ? undo_rec.block_reason()
+                              : undo_rec.undo_fail_reason();
+        if (why != nullptr) {
+          fprintf(stderr, "jxltran: not reversible: %s\n", why);
+        }
         printf("reversible_check: not_reversible\n");
       } else {
         // Run exactly the command just printed, as the user would, and compare

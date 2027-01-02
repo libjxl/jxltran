@@ -44,6 +44,8 @@ class UndoRecorder {
   // False when the run changed nothing in the codestream.
   bool has_any_step() const { return has_any_step_; }
   const char* block_reason() const { return block_reason_; }
+  // Why the last BuildUndoCommandLine returned false (nullptr if no reason).
+  const char* undo_fail_reason() const { return undo_fail_reason_; }
 
   // --- Capture helpers (call from jxltran transform in forward order) ---
 
@@ -160,6 +162,11 @@ class UndoRecorder {
   bool box_pipeline_ok_ = true;
   bool codestream_ok_ = true;
   const char* block_reason_ = nullptr;
+  mutable const char* undo_fail_reason_ = nullptr;
+  bool FailUndo(const char* reason) const {
+    undo_fail_reason_ = reason;
+    return false;
+  }
 
   bool has_any_step_ = false;
 

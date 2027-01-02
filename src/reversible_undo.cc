@@ -866,11 +866,15 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       toc_was_canonical = false;
     }
   }
-  if (toc_undo_ && !toc_was_canonical) return false;
+  if (toc_undo_ && !toc_was_canonical)
+    return FailUndo(
+        "--group_order on a frame that already had a custom group order (TOC "
+        "permutation): no undo option restores an arbitrary permutation");
   if (!lf_smoothing_frames_.empty() && !lf_smoothing_uniform_) {
     // Frames in scope started out mixed; one --set-lf-smoothing cannot put
     // them back individually.
-    return false;
+    return FailUndo("--set-lf-smoothing: the frames in scope started out "
+                    "mixed; one option cannot restore them individually");
   }
   // Blend undos use frame indices of OUTPUT, which the undo's own keep list
   // remaps. With a reorder, a frame whose tail the undo reorder would not
@@ -899,7 +903,8 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       const FrameHeader& fh = ks.headers_before[i];
       if (fh.frame_type != kFrameTypeRegular &&
           fh.frame_type != kFrameTypeSkipProgressive) {
-        return false;
+        return FailUndo("--keep-listed-frames: a frame whose blending the undo "
+                        "must restore is not regular");
       }
       BlendUndo u;
       u.frame_index = first_pos[i];
@@ -913,7 +918,8 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
   }
   for (const BlendUndo& b : blend_undos) {
     if (!ExtraChannelBlendingMatchesMain(b.main, b.ec)) {
-      return false;
+      return FailUndo("extra channel blending differs from the main blending; "
+                      "--set-frame-blends cannot restore it");
     }
   }
   // Frame indices for the undo run. Edits before the keep step address its
@@ -1008,7 +1014,7 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
   if (undo_extra_channels_) {
     for (const auto& pr : extra_channel_undo_) {
       if (!AppendSetExtraChannelRestoreToCmd(pr.first, pr.second, &cmd)) {
-        return false;
+        return FailUndo("extra channel header restore cannot be expressed");
       }
     }
   }
@@ -1153,7 +1159,9 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
 
   if (!loop_filter_undos_.empty()) {
     cmd += " --set-loop-filter=";
-    if (loop_filter_undo_uniform_) {
+    // The uniform form only reaches regular frames; with a frame type change
+    // on the same pass, some of them are still reference-only when it runs.
+    if (loop_filter_undo_uniform_ && frame_type_undos_.empty()) {
       cmd += loop_filter_undos_[0].spec;
     } else {
       for (size_t i = 0; i < loop_filter_undos_.size(); ++i) {
@@ -1280,7 +1288,7 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       any_trim = true;
       auto it = trim_by_frame.find(pre(e.frame_index));
       if (it != trim_by_frame.end() && it->second != e.lf_chunk0_tail_trim_bytes) {
-        return false;
+        return FailUndo("different LF-global tail trims for one frame");
       }
       trim_by_frame[pre(e.frame_index)] = e.lf_chunk0_tail_trim_bytes;
     }
@@ -1289,7 +1297,7 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       any_trim = true;
       auto it = trim_by_frame.find(pre(e.frame_index));
       if (it != trim_by_frame.end() && it->second != e.lf_chunk0_tail_trim_bytes) {
-        return false;
+        return FailUndo("different LF-global tail trims for one frame");
       }
       trim_by_frame[pre(e.frame_index)] = e.lf_chunk0_tail_trim_bytes;
     }
@@ -1339,14 +1347,19 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       const PhotonNoiseForwardKind k0 = photon_undos_[0].forward_kind;
       if (k0 != PhotonNoiseForwardKind::kRemove &&
           k0 != PhotonNoiseForwardKind::kReplace) {
-        return false;
+        return FailUndo(
+            "photon noise undo: frames were changed in different ways");
       }
       for (const PhotonNoiseUndoSpec& u : photon_undos_) {
-        if (u.forward_kind != k0) return false;
+        if (u.forward_kind != k0)
+          return FailUndo(
+              "photon noise undo: frames were changed in different ways");
       }
       const std::array<uint8_t, 10>& ref = photon_undos_[0].prior_bytes;
       for (const PhotonNoiseUndoSpec& u : photon_undos_) {
-        if (u.prior_bytes != ref) return false;
+        if (u.prior_bytes != ref)
+          return FailUndo(
+              "photon noise undo: frames were changed in different ways");
       }
       cmd += " --set-photon-noise-weights=";
       cmd += HexLowerPhoton10(ref);

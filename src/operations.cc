@@ -659,10 +659,16 @@ bool ApplySetLoopFilter(ParsedCodestream* cs,
     const uint32_t ft = cs->frames[fi].frame.frame_type;
     return ft == kFrameTypeRegular || ft == kFrameTypeSkipProgressive;
   };
+  // Every frame but an LF frame has a loop filter bundle; naming a reference-
+  // only frame explicitly is how undo commands restore one that a frame type
+  // change on the same pass turns back into a regular frame.
+  const auto explicit_ok = [&](size_t fi) {
+    return cs->frames[fi].frame.frame_type != kFrameTypeLF;
+  };
   for (const LoopFilterChange& ch : changes) {
     if (ch.frame_index != static_cast<size_t>(-1)) {
       if (ch.frame_index >= cs->frames.size() ||
-          !has_loop_filter(ch.frame_index)) {
+          !explicit_ok(ch.frame_index)) {
         fprintf(stderr,
                 "jxltran: --set-loop-filter: frame %" PRIuS
                 " does not exist or has no loop filter\n",
@@ -2835,6 +2841,13 @@ bool ApplySplinesFromFile(ParsedCodestream* cs, const char* path,
       return false;
     }
     FramedUnit& fu = cs->frames[fi];
+    if (!IsRegularOrSkipProgressive(fu)) {
+      fprintf(stderr,
+              "jxltran: --set-splines-from: frame %" PRIuS " is not a regular or "
+              "skip-progressive frame\n",
+              fi);
+      return false;
+    }
     if (!fu.lf_global_spline_region_valid) {
       fprintf(stderr,
               "jxltran: --set-splines-from: spline entropy insert/replace span "
@@ -2986,6 +2999,13 @@ bool ApplyRemoveSplinesAddOnly(ParsedCodestream* cs, size_t fi,
     return false;
   }
   FramedUnit& fu = cs->frames[fi];
+  if (!IsRegularOrSkipProgressive(fu)) {
+    fprintf(stderr,
+            "jxltran: --clear-splines-frames: frame %" PRIuS " is not a regular "
+            "or skip-progressive frame\n",
+            fi);
+    return false;
+  }
   if (!fu.lf_global_spline_region_valid) {
     fprintf(stderr,
             "jxltran: --clear-splines-frames: spline entropy span unknown for frame "
