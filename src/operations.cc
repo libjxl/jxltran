@@ -3939,16 +3939,18 @@ struct SlotReads {
   std::array<size_t, kNumReferenceSlots> patch_from{};
 };
 
-// |ids[i]| names frame i (its source index). Simulates which frame fills
-// which reference slot, in decode order.
-std::vector<SlotReads> CollectSlotReads(const std::vector<FramedUnit>& frames,
-                                        const std::vector<size_t>& ids,
-                                        uint32_t canvas_w, uint32_t canvas_h) {
+// |ids[i]| names frame i (its source index); |patch_masks[i]| is its
+// lf_global_patch_ref_slot_mask. Simulates which frame fills which reference
+// slot, in decode order.
+std::vector<SlotReads> CollectSlotReads(
+    const std::vector<const FrameHeader*>& frames,
+    const std::vector<uint32_t>& patch_masks, const std::vector<size_t>& ids,
+    uint32_t canvas_w, uint32_t canvas_h) {
   std::array<size_t, kNumReferenceSlots> slot_frame;
   slot_frame.fill(kNoFrame);
   std::vector<SlotReads> out(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) {
-    const FrameHeader& fh = frames[i].frame;
+    const FrameHeader& fh = *frames[i];
     if (fh.frame_type == kFrameTypeLF) continue;
     SlotReads& r = out[i];
     if (fh.frame_type != kFrameTypeReferenceOnly) {
@@ -3957,7 +3959,7 @@ std::vector<SlotReads> CollectSlotReads(const std::vector<FramedUnit>& frames,
       r.base_slot = fh.blending_info.source & 3u;
       r.base_from = slot_frame[r.base_slot];
     }
-    r.patch_mask = frames[i].lf_global_patch_ref_slot_mask;
+    r.patch_mask = patch_masks[i];
     r.patch_from.fill(kNoFrame);
     for (size_t s = 0; s < kNumReferenceSlots; ++s) {
       if (r.patch_mask & (1u << s)) r.patch_from[s] = slot_frame[s];
@@ -3967,6 +3969,77 @@ std::vector<SlotReads> CollectSlotReads(const std::vector<FramedUnit>& frames,
     if (can_save) slot_frame[fh.save_as_reference & 3u] = ids[i];
   }
   return out;
+}
+
+std::vector<SlotReads> CollectSlotReads(const std::vector<FramedUnit>& frames,
+                                        const std::vector<size_t>& ids,
+                                        uint32_t canvas_w, uint32_t canvas_h) {
+  std::vector<const FrameHeader*> hs;
+  std::vector<uint32_t> masks;
+  for (const FramedUnit& fu : frames) {
+    hs.push_back(&fu.frame);
+    masks.push_back(fu.lf_global_patch_ref_slot_mask);
+  }
+  return CollectSlotReads(hs, masks, ids, canvas_w, canvas_h);
+}
+
+// After RecomputeKeptFrameTails: a re-derived save_as_reference is right for
+// a delta animation (each frame drawn over the previous one), but wrong when
+// the next frame read its base from an earlier frame that is still there
+// (e.g. a background saved once, with every frame blending over it). For
+// each frame whose slot changed, put back its input slot when that makes
+// more kept frames read the same (non-empty) input frame as in the input.
+void KeepInputSlotsWhereBetter(const std::vector<FramedUnit>& in,
+                               std::vector<FrameHeader*>* out_hs,
+                               const std::vector<uint32_t>& out_masks,
+                               const std::vector<size_t>& order,
+                               uint32_t canvas_w, uint32_t canvas_h) {
+  std::vector<size_t> in_ids(in.size());
+  for (size_t i = 0; i < in.size(); ++i) in_ids[i] = i;
+  const std::vector<SlotReads> before =
+      CollectSlotReads(in, in_ids, canvas_w, canvas_h);
+  std::vector<const FrameHeader*> hs(out_hs->begin(), out_hs->end());
+  auto matching = [&]() {
+    const std::vector<SlotReads> after =
+        CollectSlotReads(hs, out_masks, order, canvas_w, canvas_h);
+    size_t n = 0;
+    for (size_t j = 0; j < after.size(); ++j) {
+      const SlotReads& a = after[j];
+      const SlotReads& b = before[order[j]];
+      // Only reads of an actual frame count: a frame that blended over an
+      // empty slot is the bottom of a layer stack, and restacking layers
+      // should put it over whatever now comes before it.
+      if (a.reads_base && b.base_from != kNoFrame &&
+          a.base_from == b.base_from) {
+        ++n;
+      }
+      for (uint32_t s = 0; s < kNumReferenceSlots; ++s) {
+        if ((a.patch_mask & (1u << s)) && b.patch_from[s] != kNoFrame &&
+            a.patch_from[s] == b.patch_from[s]) {
+          ++n;
+        }
+      }
+    }
+    return n;
+  };
+  size_t best = matching();
+  for (size_t i = 0; i < out_hs->size(); ++i) {
+    FrameHeader& fh = *(*out_hs)[i];
+    if (fh.frame_type == kFrameTypeLF ||
+        fh.frame_type == kFrameTypeReferenceOnly || fh.is_last) {
+      continue;
+    }
+    const uint32_t was = in[order[i]].frame.save_as_reference;
+    const uint32_t now = fh.save_as_reference;
+    if (now == was) continue;
+    fh.save_as_reference = was;
+    const size_t m = matching();
+    if (m > best) {
+      best = m;
+    } else {
+      fh.save_as_reference = now;
+    }
+  }
 }
 
 std::string SourceFrameName(size_t id) {
@@ -4111,6 +4184,11 @@ bool ApplyKeepListedFrames(ParsedCodestream* cs,
     for (FramedUnit& fu : cs->frames) hs.push_back(&fu.frame);
     RecomputeKeptFrameTails(&hs, order, n_src_frames, canvas_w, canvas_h,
                             have_animation);
+    std::vector<uint32_t> masks;
+    for (const FramedUnit& fu : cs->frames) {
+      masks.push_back(fu.lf_global_patch_ref_slot_mask);
+    }
+    KeepInputSlotsWhereBetter(src, &hs, masks, order, canvas_w, canvas_h);
   }
 
   if (warn_dependencies && !identity_ordered) {
@@ -4140,9 +4218,15 @@ bool ApplyKeepListedFrames(ParsedCodestream* cs,
       sim.push_back(cs->frames[first_pos[i]].frame);
     }
     std::vector<FrameHeader*> hs;
-    for (FrameHeader& fh : sim) hs.push_back(&fh);
+    std::vector<uint32_t> masks;
+    for (size_t i = 0; i < n_src_frames; ++i) {
+      hs.push_back(&sim[i]);
+      masks.push_back(cs->frames[first_pos[i]].lf_global_patch_ref_slot_mask);
+    }
     RecomputeKeptFrameTails(&hs, first_pos, order.size(), canvas_w, canvas_h,
                             have_animation);
+    KeepInputSlotsWhereBetter(cs->frames, &hs, masks, first_pos, canvas_w,
+                              canvas_h);
     undo_out->tail_fix.assign(n_src_frames, 0);
     for (size_t i = 0; i < n_src_frames; ++i) {
       if (tail_differs(src[i].frame, sim[i])) undo_out->tail_fix[i] = 1;

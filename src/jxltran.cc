@@ -48,21 +48,6 @@ static bool ParseKeepToken(const char* str) {
   return strcmp(str, "keep") == 0 || strcmp(str, "as-is") == 0;
 }
 
-// Print `reversible_undo:` once: multi-line (indented) when flags are present so
-// bug reports stay readable without duplicate one-line / pretty variants.
-static void PrintReversibleUndoLine(const std::string& undo_line) {
-  if (undo_line.find(" --") == std::string::npos) {
-    printf("reversible_undo: %s\n", undo_line.c_str());
-    return;
-  }
-  std::string pretty = undo_line;
-  for (size_t p = 0; (p = pretty.find(" --", p)) != std::string::npos;) {
-    pretty.replace(p, 1, "\n  ");
-    p += 3;
-  }
-  printf("reversible_undo:\n  %s\n", pretty.c_str());
-}
-
 static bool StoreExtractIccPath(const char* s, const char** out) {
   *out = s;
   return true;
@@ -3925,7 +3910,12 @@ static bool SplitShellCommand(const std::string& s,
   bool in_word = false;
   for (size_t i = 0; i < s.size(); ++i) {
     const char c = s[i];
-    if (c == ' ' || c == '\t' || c == '\n') {
+    if (c == '\\' && i + 1 < s.size() && s[i + 1] == '\n') {
+      ++i;  // Line continuation.
+      if (in_word) out->push_back(cur);
+      cur.clear();
+      in_word = false;
+    } else if (c == ' ' || c == '\t' || c == '\n') {
       if (in_word) out->push_back(cur);
       cur.clear();
       in_word = false;
@@ -3953,6 +3943,71 @@ static bool SplitShellCommand(const std::string& s,
     }
   }
   if (in_word) out->push_back(cur);
+  return true;
+}
+
+// True if |w| can be printed without shell quoting.
+static bool ShellSafeWord(const std::string& w) {
+  if (w.empty()) return false;
+  for (char c : w) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || strchr("._/+=:,@%-", c) != nullptr;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+static std::string ShellSingleQuote(const std::string& w) {
+  std::string out = "'";
+  for (char c : w) {
+    if (c == '\'') {
+      out += "'\\''";
+    } else {
+      out.push_back(c);
+    }
+  }
+  out.push_back('\'');
+  return out;
+}
+
+// Quotes |w| only when needed; for --name=value only the value is quoted.
+static std::string ShellWord(const std::string& w) {
+  if (ShellSafeWord(w)) return w;
+  const size_t eq = w.find('=');
+  if (w.compare(0, 2, "--") == 0 && eq != std::string::npos &&
+      ShellSafeWord(w.substr(0, eq + 1))) {
+    return w.substr(0, eq + 1) + ShellSingleQuote(w.substr(eq + 1));
+  }
+  return ShellSingleQuote(w);
+}
+
+// Turns BuildUndoCommandLine's "PROG OUT [options] RESTORED" into
+// "jxltran OUT RESTORED options...": one line if it fits, otherwise one
+// option per line with shell continuations, so it can be pasted as is.
+static bool FormatUndoCommand(const std::string& raw, std::string* out) {
+  std::vector<std::string> w;
+  if (!SplitShellCommand(raw, &w) || w.size() < 3) return false;
+  const size_t slash = w[0].find_last_of('/');
+  if (slash != std::string::npos) w[0] = w[0].substr(slash + 1);
+  std::string restored = w.back();
+  w.pop_back();
+  w.insert(w.begin() + 2, restored);
+  std::string one;
+  for (size_t i = 0; i < w.size(); ++i) {
+    if (i) one += ' ';
+    one += ShellWord(w[i]);
+  }
+  constexpr size_t kMaxLine = 100;
+  if (one.size() + strlen("reversible_undo: ") <= kMaxLine) {
+    *out = one;
+    return true;
+  }
+  std::string multi;
+  for (size_t i = 0; i < w.size(); ++i) {
+    if (i) multi += (i < 3) ? " " : " \\\n    ";
+    multi += ShellWord(w[i]);
+  }
+  *out = multi;
   return true;
 }
 
@@ -5387,8 +5442,11 @@ static int RunJxltran(int argc, const char* argv[]) {
   if (args.file_out && !g_running_undo_check) {
     std::string undo_line;
     const bool have_undo = undo_rec.BuildUndoCommandLine(
-        argv[0], args.file_out, "INPUT_RESTORED.jxl", &undo_line);
-    if (have_undo) PrintReversibleUndoLine(undo_line);
+        argv[0], args.file_out, "restored.jxl", &undo_line);
+    std::string pretty_undo;
+    if (have_undo && FormatUndoCommand(undo_line, &pretty_undo)) {
+      printf("reversible_undo: %s\n", pretty_undo.c_str());
+    }
     // Nothing changed in the codestream: undoing is a plain pass.
     const bool identity = !have_undo && undo_rec.box_pipeline_reversible() &&
                           undo_rec.codestream_undo_supported() &&
@@ -5410,10 +5468,13 @@ static int RunJxltran(int argc, const char* argv[]) {
         std::vector<std::string> words;
         bool split_ok = true;
         if (have_undo) {
-          std::string check_line;
+          // Parse the command as printed (quoting, word order, line
+          // continuations), with only the restored file name replaced.
+          std::string check_line, pretty_check;
           undo_rec.BuildUndoCommandLine(argv[0], args.file_out,
                                         restored_path.c_str(), &check_line);
-          split_ok = SplitShellCommand(check_line, &words);
+          split_ok = FormatUndoCommand(check_line, &pretty_check) &&
+                     SplitShellCommand(pretty_check, &words);
         } else {
           words = {argv[0], args.file_out, restored_path};
         }

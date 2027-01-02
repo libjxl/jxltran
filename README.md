@@ -162,7 +162,15 @@ Edits to **per-frame** codestream fields: blend parameters, animation tick durat
 
 ### Undo
 
-Every run that writes a file prints `reversible_undo:` with a jxltran command that turns the output back into the input, when the edits are supported. With **`--check_reversible`**, jxltran runs exactly that command and prints `reversible_check: ok` only if it gives back the original codestream byte for byte, and the same metadata boxes (Exif, `jbrd`, …; compared after Brotli decompression; `reversible_note:` flags a file that is not byte-identical anyway); `not_reversible` means no undo command exists for this combination, and `mismatch` is a bug. With the default `--container=keep` / `--jxlp=keep` the box layout is kept too, so the undo also gives back the original file. A frame reorder is undoable when every frame is kept at least once (repeated frames are dropped again).
+Every run that writes a file prints `reversible_undo:` with a jxltran command that turns the output back into the input, when the edits are supported. It can be pasted into a shell as is: `jxltran OUTPUT restored.jxl options…`, on one line when it fits, otherwise one option per line with `\` continuations, quoting only words that need it:
+
+```
+$ jxltran alps.jxl alps-crop.jxl --crop=1000x600+200+100 --check_reversible
+reversible_undo: jxltran alps-crop.jxl restored.jxl --crop=1442x1080-200-100
+reversible_check: ok
+```
+
+With **`--check_reversible`**, jxltran runs exactly that command and prints `reversible_check: ok` only if it gives back the original codestream byte for byte, and the same metadata boxes (Exif, `jbrd`, …; compared after Brotli decompression; `reversible_note:` flags a file that is not byte-identical anyway); `not_reversible` means no undo command exists for this combination, and `mismatch` is a bug. With the default `--container=keep` / `--jxlp=keep` the box layout is kept too, so the undo also gives back the original file. A frame reorder is undoable when every frame is kept at least once (repeated frames are dropped again).
 
 ### Verbosity
 
