@@ -82,6 +82,8 @@ class UndoRecorder {
                                     uint32_t orient_before_header);
   void NoteFrameNameBeforeChange(const ParsedCodestream& parsed,
                                  size_t frame_index);
+  void NoteFrameDurationBeforeChange(const ParsedCodestream& parsed,
+                                     size_t frame_index);
   // |changed| = frames ApplyAdaptiveLfSmoothing flipped to |on|; |eligible| =
   // frames in scope that carry the flag.
   void NoteAdaptiveLfSmoothingChange(bool on, const std::vector<size_t>& changed,
@@ -95,6 +97,13 @@ class UndoRecorder {
   // for each insert, in the same order as |ApplySplinesFromFile| applied blocks.
   void NoteSplinesAddedOnFrames(
       const std::vector<std::pair<size_t, int64_t>>& entries);
+
+  // Call after --set-splines-from / --clear-splines-frames / --set-spline-bits
+  // replaced or removed the existing splines of |frame_index| (|parsed| was
+  // read from |orig|): records the original spline bits for the undo.
+  void NoteSplineBitsReplaced(const ParsedCodestream& parsed,
+                              const uint8_t* orig, size_t orig_size,
+                              size_t frame_index);
 
   // After OUTPUT is written, compares LF-global physical chunk0 vs the
   // pre-transform codestream and fills per-entry tail trim counts (0–255)
@@ -154,8 +163,11 @@ class UndoRecorder {
 
   // Snapshots TOC-bearing fields before ApplyTocGroupOrder; call
   // FinalizeTocGroupOrderAfterApply(toc_changed) immediately after.
+  // |orig| is the codestream |cs| was read from (for verbatim permutation
+  // bits).
   void CaptureTocBeforeGroupOrder(const ParsedCodestream& cs,
-                                  const std::vector<size_t>* only_frames);
+                                  const std::vector<size_t>* only_frames,
+                                  const uint8_t* orig, size_t orig_size);
   void FinalizeTocGroupOrderAfterApply(bool toc_changed);
 
  private:
@@ -223,6 +235,8 @@ class UndoRecorder {
     std::vector<uint8_t> old_name_utf8;
   };
   std::vector<FrameNameUndo> frame_name_undos_;
+  // (frame index, duration before the first change), in first-seen order.
+  std::vector<std::pair<size_t, uint32_t>> frame_duration_undos_;
 
   // Frames whose adaptive LF smoothing flag was flipped to |lf_smoothing_on_|.
   // The argv inverse covers every eligible frame in scope, so it is only exact
@@ -273,6 +287,15 @@ class UndoRecorder {
     uint8_t lf_chunk0_tail_trim_bytes = 0;
   };
   std::vector<SplineAddUndoEntry> spline_add_undos_;
+
+  struct SplineBitsUndoEntry {
+    size_t frame_index = 0;
+    std::vector<uint8_t> old_bytes;
+    size_t old_bits = 0;
+    int64_t forward_body_delta_bits = 0;
+    uint8_t lf_chunk0_tail_trim_bytes = 0;
+  };
+  std::vector<SplineBitsUndoEntry> spline_bits_undos_;
 
   struct PhotonBeforeSnap {
     bool had_noise = false;

@@ -391,6 +391,17 @@ bool UndoRecorder::CaptureFrameRegionBeforeMove(
   return true;
 }
 
+void UndoRecorder::NoteFrameDurationBeforeChange(const ParsedCodestream& parsed,
+                                                 size_t frame_index) {
+  if (frame_index >= parsed.frames.size()) return;
+  for (const auto& d : frame_duration_undos_) {
+    if (d.first == frame_index) return;  // keep the value before the first change
+  }
+  frame_duration_undos_.emplace_back(frame_index,
+                                     parsed.frames[frame_index].frame.duration);
+  has_any_step_ = true;
+}
+
 void UndoRecorder::NoteFrameNameBeforeChange(const ParsedCodestream& parsed,
                                              size_t frame_index) {
   if (frame_index >= parsed.frames.size()) return;
@@ -462,9 +473,41 @@ void UndoRecorder::NoteSplinesAddedOnFrames(
   has_any_step_ = true;
 }
 
+void UndoRecorder::NoteSplineBitsReplaced(const ParsedCodestream& parsed,
+                                          const uint8_t* orig, size_t orig_size,
+                                          size_t frame_index) {
+  if (frame_index >= parsed.frames.size()) return;
+  const FramedUnit& fu = parsed.frames[frame_index];
+  const size_t a = fu.lf_global_spline_region_abs_start_bit;
+  const size_t b = fu.lf_global_spline_region_abs_end_bit;
+  if (b < a || (b + 7) / 8 > orig_size) {
+    SetCodestreamNotReversible("spline span outside the input codestream");
+    return;
+  }
+  for (const SplineBitsUndoEntry& e : spline_bits_undos_) {
+    if (e.frame_index == frame_index) return;
+  }
+  SplineBitsUndoEntry e;
+  e.frame_index = frame_index;
+  e.old_bits = b - a;
+  e.old_bytes.assign((e.old_bits + 7) / 8, 0);
+  for (size_t i = 0; i < e.old_bits; ++i) {
+    const size_t p = a + i;
+    if ((orig[p >> 3] >> (p & 7)) & 1) {
+      e.old_bytes[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
+    }
+  }
+  e.forward_body_delta_bits = fu.spline_edit_delta_bits;
+  spline_bits_undos_.push_back(std::move(e));
+  has_any_step_ = true;
+}
+
 void UndoRecorder::FinalizeSplineLfGlobalChunk0TailTrim(
     const uint8_t* ref_cs, size_t ref_n, const uint8_t* out_cs, size_t out_n) {
-  if (spline_add_undos_.empty() && lf_global_scale_undos_.empty()) return;
+  if (spline_add_undos_.empty() && spline_bits_undos_.empty() &&
+      lf_global_scale_undos_.empty()) {
+    return;
+  }
   ParsedCodestream ref_parsed;
   ParsedCodestream out_parsed;
   if (!ReadCodestream(ref_cs, ref_n, &ref_parsed) ||
@@ -473,6 +516,9 @@ void UndoRecorder::FinalizeSplineLfGlobalChunk0TailTrim(
   }
   std::vector<size_t> frames;
   for (const SplineAddUndoEntry& e : spline_add_undos_) {
+    frames.push_back(e.frame_index);
+  }
+  for (const SplineBitsUndoEntry& e : spline_bits_undos_) {
     frames.push_back(e.frame_index);
   }
   for (const LfGlobalScaleUndoEntry& e : lf_global_scale_undos_) {
@@ -504,6 +550,30 @@ void UndoRecorder::FinalizeSplineLfGlobalChunk0TailTrim(
     trim[fi] = (pad > 0 && pad <= 255 * 8)
                    ? static_cast<uint8_t>((pad + 7) / 8)
                    : 0;
+  }
+  // Replacing O spline bits by N grows section 0 by the forward delta
+  // D >= N - O (whole bytes); restoring O bits adds the same rounding again,
+  // so the undo trims ceil((D - (N - O)) / 8) bytes.
+  for (const SplineBitsUndoEntry& e : spline_bits_undos_) {
+    const size_t fi = e.frame_index;
+    if (fi >= out_parsed.frames.size()) continue;
+    const FramedUnit& fu = out_parsed.frames[fi];
+    if (fu.lf_global_spline_rel_end_bit < fu.lf_global_spline_rel_start_bit) {
+      continue;
+    }
+    const int64_t n = static_cast<int64_t>(fu.lf_global_spline_rel_end_bit -
+                                           fu.lf_global_spline_rel_start_bit);
+    const int64_t pad =
+        e.forward_body_delta_bits - (n - static_cast<int64_t>(e.old_bits));
+    trim[fi] = (pad > 0 && pad <= 255 * 8)
+                   ? static_cast<uint8_t>((pad + 7) / 8)
+                   : 0;
+  }
+  for (SplineBitsUndoEntry& e : spline_bits_undos_) {
+    auto it = trim.find(e.frame_index);
+    if (it != trim.end()) {
+      e.lf_chunk0_tail_trim_bytes = it->second;
+    }
   }
   for (SplineAddUndoEntry& e : spline_add_undos_) {
     auto it = trim.find(e.frame_index);
@@ -808,39 +878,34 @@ void UndoRecorder::FinalizePipelineCompatibility() {
     SetCodestreamNotReversible(
         "--crop combined with --set-frame-region (multi-pass undo not emitted)");
   }
-  if (crop_undo_ && !loop_filter_undos_.empty()) {
+  if (!frame_region_undos_.empty() &&
+      (!spline_add_undos_.empty() || !spline_bits_undos_.empty())) {
     SetCodestreamNotReversible(
-        "--crop combined with --gab-* or --set-epf-*");
-  }
-  if (crop_undo_ && !spline_add_undos_.empty()) {
-    SetCodestreamNotReversible(
-        "--crop combined with --set-splines-from (add-only undo not emitted)");
-  }
-  if (crop_undo_ && !lf_global_scale_undos_.empty()) {
-    SetCodestreamNotReversible(
-        "--crop combined with --lf-global-scale (undo not emitted)");
-  }
-  if (!frame_region_undos_.empty() && !spline_add_undos_.empty()) {
-    SetCodestreamNotReversible(
-        "--set-frame-region combined with --set-splines-from (add-only undo not "
-        "emitted)");
-  }
-  // The undo's --group_order=0 cannot strip a TOC permutation in the same run
-  // as an edit that resizes the LF-global section.
-  if (toc_undo_ && (!photon_undos_.empty() || !spline_add_undos_.empty() ||
-                    !lf_global_scale_undos_.empty() ||
-                    !chan_corr_undos_.empty() ||
-                    !lf_dc_quant_undos_.empty())) {
-    SetCodestreamNotReversible(
-        "--group_order combined with an LF-global edit (photon noise, splines, "
-        "LF scale or DC quant)");
+        "--set-frame-region combined with a spline edit");
   }
 }
 
 void UndoRecorder::CaptureTocBeforeGroupOrder(
-    const ParsedCodestream& cs, const std::vector<size_t>* only_frames) {
+    const ParsedCodestream& cs, const std::vector<size_t>* only_frames,
+    const uint8_t* orig, size_t orig_size) {
   if (!CaptureTocSnapshotsBeforeGroupOrder(cs, only_frames, &toc_snaps_)) {
     toc_snaps_.clear();
+    return;
+  }
+  for (FramedUnitTocSnapshot& snap : toc_snaps_) {
+    const FramedUnit& fu = cs.frames[snap.frame_index];
+    if (snap.toc_perm.empty() || fu.toc_perm != fu.toc_perm_parsed) continue;
+    const size_t a = fu.original_frame_byte_offset * 8 + fu.toc_start_bit;
+    const size_t nb = fu.toc_perm_end_bits;
+    if (nb < 2 || (a + nb + 7) / 8 > orig_size) continue;
+    snap.toc_perm_nbits = nb;
+    snap.toc_perm_bits.assign((nb + 7) / 8, 0);
+    for (size_t i = 0; i < nb; ++i) {
+      const size_t p = a + i;
+      if ((orig[p >> 3] >> (p & 7)) & 1) {
+        snap.toc_perm_bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
+      }
+    }
   }
 }
 
@@ -866,10 +931,16 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       toc_was_canonical = false;
     }
   }
-  if (toc_undo_ && !toc_was_canonical)
-    return FailUndo(
-        "--group_order on a frame that already had a custom group order (TOC "
-        "permutation): no undo option restores an arbitrary permutation");
+  if (toc_undo_ && !toc_was_canonical) {
+    for (const FramedUnitTocSnapshot& snap : toc_snaps_) {
+      if (snap.toc_strip_perm_reorder ||
+          (!snap.toc_perm.empty() && snap.toc_perm_nbits == 0)) {
+        return FailUndo(
+            "--group_order on a frame whose TOC permutation bits could not be "
+            "captured");
+      }
+    }
+  }
   if (!lf_smoothing_frames_.empty() && !lf_smoothing_uniform_) {
     // Frames in scope started out mixed; one --set-lf-smoothing cannot put
     // them back individually.
@@ -1072,7 +1143,8 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
       cmd += b;
     }
   }
-  if (!lf_global_scale_undos_.empty() && spline_add_undos_.empty()) {
+  if (!lf_global_scale_undos_.empty() && spline_add_undos_.empty() &&
+      spline_bits_undos_.empty()) {
     bool any_trim_lf = false;
     std::map<size_t, uint8_t> trim_lf;
     for (const LfGlobalScaleUndoEntry& e : lf_global_scale_undos_) {
@@ -1144,7 +1216,24 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
     cmd += opsin_restore_spec_;
   }
 
-  if (toc_undo_) {
+  if (toc_undo_ && !toc_was_canonical) {
+    // Some frames had a permutation: restore each frame's TOC order exactly
+    // (NBITS 0 = no permutation).
+    static const char kHex[] = "0123456789abcdef";
+    cmd += " --toc-permutation=";
+    for (size_t i = 0; i < toc_snaps_.size(); ++i) {
+      const FramedUnitTocSnapshot& snap = toc_snaps_[i];
+      if (i != 0) cmd += ',';
+      char b[48];
+      snprintf(b, sizeof(b), "%" PRIuS ":%" PRIuS ":", pre(snap.frame_index),
+               snap.toc_perm_nbits);
+      cmd += b;
+      for (uint8_t v : snap.toc_perm_bits) {
+        cmd += kHex[v >> 4];
+        cmd += kHex[v & 15];
+      }
+    }
+  } else if (toc_undo_) {
     cmd += " --group_order=0";
     if (!selective_frames_.empty()) {
       cmd += " --frames=";
@@ -1172,6 +1261,16 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
         cmd += b;
         cmd += loop_filter_undos_[i].spec;
       }
+    }
+  }
+
+  if (!frame_duration_undos_.empty()) {
+    cmd += " --set-frame-durations=";
+    for (size_t i = 0; i < frame_duration_undos_.size(); ++i) {
+      char b[48];
+      snprintf(b, sizeof(b), "%s%" PRIuS ":%" PRIu32, i ? "," : "",
+               frame_duration_undos_[i].first, frame_duration_undos_[i].second);
+      cmd += b;
     }
   }
 
@@ -1266,7 +1365,7 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
     }
   }
 
-  if (!spline_add_undos_.empty()) {
+  if (!spline_add_undos_.empty() || !spline_bits_undos_.empty()) {
     std::vector<size_t> u;
     u.reserve(spline_add_undos_.size());
     for (const SplineAddUndoEntry& e : spline_add_undos_) {
@@ -1274,16 +1373,42 @@ bool UndoRecorder::BuildUndoCommandLine(const char* argv0, const char* out_jxl,
     }
     std::sort(u.begin(), u.end());
     u.erase(std::unique(u.begin(), u.end()), u.end());
-    cmd += " --clear-splines-frames=";
+    if (!u.empty()) cmd += " --clear-splines-frames=";
     for (size_t i = 0; i < u.size(); ++i) {
       if (i != 0) cmd += ',';
       char buf[32];
       snprintf(buf, sizeof(buf), "%" PRIuS, u[i]);
       cmd += buf;
     }
+    if (!spline_bits_undos_.empty()) {
+      static const char kHex[] = "0123456789abcdef";
+      cmd += " --set-spline-bits=";
+      bool first_sb = true;
+      for (const SplineBitsUndoEntry& e : spline_bits_undos_) {
+        if (!first_sb) cmd += ',';
+        first_sb = false;
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%" PRIuS ":%" PRIuS ":", pre(e.frame_index),
+                 e.old_bits);
+        cmd += buf;
+        for (uint8_t v : e.old_bytes) {
+          cmd += kHex[v >> 4];
+          cmd += kHex[v & 15];
+        }
+      }
+    }
     bool any_trim = false;
     std::map<size_t, uint8_t> trim_by_frame;
     for (const SplineAddUndoEntry& e : spline_add_undos_) {
+      if (e.lf_chunk0_tail_trim_bytes == 0) continue;
+      any_trim = true;
+      auto it = trim_by_frame.find(pre(e.frame_index));
+      if (it != trim_by_frame.end() && it->second != e.lf_chunk0_tail_trim_bytes) {
+        return FailUndo("different LF-global tail trims for one frame");
+      }
+      trim_by_frame[pre(e.frame_index)] = e.lf_chunk0_tail_trim_bytes;
+    }
+    for (const SplineBitsUndoEntry& e : spline_bits_undos_) {
       if (e.lf_chunk0_tail_trim_bytes == 0) continue;
       any_trim = true;
       auto it = trim_by_frame.find(pre(e.frame_index));

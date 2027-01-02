@@ -1279,6 +1279,65 @@ static bool ParseLfChunk0TailTrimArg(const char* s, LfChunk0TailTrimArg* out) {
   return true;
 }
 
+struct SplineBitsArg {
+  bool set = false;
+  struct Entry {
+    size_t frame = 0;
+    size_t nbits = 0;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Entry> entries;
+};
+
+// FRAME:NBITS:HEX[,...]; bytes in codestream order, bits LSB-first.
+static bool ParseSplineBitsArg(const char* s, SplineBitsArg* out) {
+  out->set = true;
+  out->entries.clear();
+  const auto hexval = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  const char* p = (s == nullptr) ? "" : s;
+  while (*p != '\0') {
+    SplineBitsArg::Entry e;
+    char* end = nullptr;
+    e.frame = strtoul(p, &end, 10);
+    if (end == p || *end != ':') break;
+    p = end + 1;
+    e.nbits = strtoul(p, &end, 10);
+    if (end == p) break;
+    p = end;
+    if (*p == ':') {
+      ++p;
+      while (hexval(p[0]) >= 0 && hexval(p[1]) >= 0) {
+        e.bytes.push_back(static_cast<uint8_t>(hexval(p[0]) * 16 + hexval(p[1])));
+        p += 2;
+      }
+    }
+    if (e.bytes.size() != (e.nbits + 7) / 8) break;
+    for (const auto& o : out->entries) {
+      if (o.frame == e.frame) {
+        fprintf(stderr, "jxltran: duplicate frame %" PRIuS " in FRAME:NBITS:HEX list\n",
+                e.frame);
+        return false;
+      }
+    }
+    out->entries.push_back(std::move(e));
+    if (*p == ',') {
+      ++p;
+      continue;
+    }
+    if (*p == '\0') return true;
+    break;
+  }
+  fprintf(stderr,
+          "jxltran: expected FRAME:NBITS:HEX[,...] with ceil(NBITS/8) hex "
+          "bytes\n");
+  return false;
+}
+
 struct KeepFramesArg {
   bool set = false;
   std::vector<size_t> indices;
@@ -2476,6 +2535,8 @@ struct Args {
   const char* set_opsin = nullptr;
   FramesArg clear_splines_frames;
   LfChunk0TailTrimArg lf_chunk0_tail_trim;
+  SplineBitsArg set_spline_bits;
+  SplineBitsArg toc_permutation;
   LfGlobalScaleUnpadArg lf_global_scale_unpad;
   const char* set_exif = nullptr;
   const char* set_xmp = nullptr;
@@ -2544,6 +2605,8 @@ struct Args {
   bool NeedsClearSplinesFrames() const { return clear_splines_frames.set; }
 
   bool NeedsLfGlobalChunk0TailTrim() const { return lf_chunk0_tail_trim.set; }
+  bool NeedsSetSplineBits() const { return set_spline_bits.set; }
+  bool NeedsTocPermutation() const { return toc_permutation.set; }
 
   bool NeedsKeepListedFrames() const { return keep_listed_frames; }
 
@@ -3062,6 +3125,14 @@ struct Args {
         "Implies --group_order=custom.",
         &group_order_list, ParseGroupOrderList);
     cmdline->AddOptionValue(
+        '\0', "toc-permutation", "LIST",
+        "Restore a frame's TOC section order verbatim: FRAME:NBITS:HEX, "
+        "comma-separated,\n"
+        "with the permutation bits as stored (flag + Lehmer entropy, LSB-first); "
+        "NBITS 0\n"
+        "removes the permutation. Used by the reversible undo of --group_order.",
+        &toc_permutation, ParseSplineBitsArg);
+    cmdline->AddOptionValue(
         '\0', "center_x", "X",
         "With --group_order=1, image X coordinate (pixels) for the center used "
         "to pick the\n"
@@ -3277,11 +3348,22 @@ struct Args {
         "no splines\n"
         "before insertion. Mutually exclusive with --set-splines-from on the "
         "same pass.\n"
-        "Standalone use is not in the reversible-undo scope.",
+        "Reversible (the undo restores the original bits with "
+        "--set-spline-bits).",
         &clear_splines_frames, ParseFramesArg);
     cmdline->AddOptionValue(
+        '\0', "set-spline-bits", "LIST",
+        "Replace the LF-global spline entropy of a frame verbatim: "
+        "FRAME:NBITS:HEX,\n"
+        "comma-separated, with ceil(NBITS/8) hex bytes (bits LSB-first, as "
+        "stored).\n"
+        "NBITS 0 removes the splines. Used by the reversible undo of spline "
+        "edits.",
+        &set_spline_bits, ParseSplineBitsArg);
+    cmdline->AddOptionValue(
         '\0', "lf-global-chunk0-tail-trim-bytes", "LIST",
-        "After --clear-splines-frames in the same pass, shrink LF-global physical "
+        "After --clear-splines-frames or --set-spline-bits in the same pass, "
+        "shrink LF-global physical "
         "TOC\n"
         "section 0 by LIST trailing whole zero bytes (syntax: FRAME:BYTES with "
         "BYTES\n"
@@ -3289,7 +3371,7 @@ struct Args {
         "spline\n"
         "insert/remove left extra zero padding vs the pre-edit codestream. Each "
         "FRAME\n"
-        "must be listed in --clear-splines-frames.",
+        "must be listed in --clear-splines-frames or --set-spline-bits.",
         &lf_chunk0_tail_trim, ParseLfChunk0TailTrimArg);
     cmdline->AddHelpText("\nDebugging:", 0);
     cmdline->AddOptionFlag(
@@ -3337,7 +3419,8 @@ static bool InfoModeUsesNonDefaultOptions(const Args& a) {
          a.set_lf_dc_quant.set ||
          a.lf_global_scale.set || a.saturation.set || a.set_qm_scale.set ||
          a.set_lf_chan_corr.set || a.set_splines_from != nullptr ||
-         a.clear_splines_frames.set ||
+         a.clear_splines_frames.set || a.set_spline_bits.set ||
+         a.toc_permutation.set ||
          a.lf_chunk0_tail_trim.set ||
          a.gab_blur != nullptr ||
          a.gab_sharpen != nullptr || a.gab_weights != nullptr ||
@@ -3929,6 +4012,7 @@ static int RunJxltran(int argc, const char* argv[]) {
       !args.NeedsLfQuantRegionEdit() &&
       !args.NeedsSplinesSet() &&
       !args.NeedsClearSplinesFrames() && !args.NeedsLfGlobalChunk0TailTrim() &&
+      !args.NeedsSetSplineBits() &&
       args.group_order == jxltran::TocGroupOrderCli::kKeep &&
       !args.NeedsEpfIters() && !args.NeedsEpfAmpScale() &&
       !args.NeedsEpfUniformity() && !args.NeedsLfSmoothing() &&
@@ -3943,7 +4027,7 @@ static int RunJxltran(int argc, const char* argv[]) {
             "--set-epf-amplitude-scale, --set-epf-uniformity, "
             "--set-photon-noise-iso, --set-photon-noise-weights, "
             "--lf-dc-quant-mul, --set-lf-dc-quant, --lf-global-scale, "
-            "--set-splines-from, --clear-splines-frames, "
+            "--set-splines-from, --clear-splines-frames, --set-spline-bits, "
             "--lf-global-chunk0-tail-trim-bytes, --set-frame-names, "
             "--set-frame-types, --set-frame-region, or a\n"
             "non-default --group_order\n");
@@ -3991,21 +4075,51 @@ static int RunJxltran(int argc, const char* argv[]) {
             "--clear-splines-frames\n");
     return 1;
   }
-  if (args.NeedsLfGlobalChunk0TailTrim() && !args.NeedsClearSplinesFrames() &&
-      !args.NeedsLfGlobalScale()) {
+  if (args.NeedsTocPermutation() &&
+      args.group_order != jxltran::TocGroupOrderCli::kKeep) {
     fprintf(stderr,
-            "jxltran: --lf-global-chunk0-tail-trim-bytes requires "
-            "--clear-splines-frames or --lf-global-scale in the same invocation\n");
+            "jxltran: do not combine --toc-permutation with --group_order\n");
     return 1;
   }
-  if (args.NeedsLfGlobalChunk0TailTrim() && args.NeedsClearSplinesFrames()) {
+  if (args.NeedsSplinesSet() && args.NeedsSetSplineBits()) {
+    fprintf(stderr,
+            "jxltran: do not combine --set-splines-from with "
+            "--set-spline-bits\n");
+    return 1;
+  }
+  if (args.NeedsSetSplineBits() && args.NeedsClearSplinesFrames()) {
+    for (const auto& e : args.set_spline_bits.entries) {
+      if (std::binary_search(args.clear_splines_frames.indices.begin(),
+                             args.clear_splines_frames.indices.end(), e.frame)) {
+        fprintf(stderr,
+                "jxltran: frame %" PRIuS " is in both --clear-splines-frames "
+                "and --set-spline-bits\n",
+                e.frame);
+        return 1;
+      }
+    }
+  }
+  if (args.NeedsLfGlobalChunk0TailTrim() && !args.NeedsClearSplinesFrames() &&
+      !args.NeedsSetSplineBits() && !args.NeedsLfGlobalScale()) {
+    fprintf(stderr,
+            "jxltran: --lf-global-chunk0-tail-trim-bytes requires "
+            "--clear-splines-frames, --set-spline-bits or --lf-global-scale in "
+            "the same invocation\n");
+    return 1;
+  }
+  if (args.NeedsLfGlobalChunk0TailTrim() &&
+      (args.NeedsClearSplinesFrames() || args.NeedsSetSplineBits())) {
     for (const auto& pr : args.lf_chunk0_tail_trim.pairs) {
-      if (!std::binary_search(args.clear_splines_frames.indices.begin(),
-                              args.clear_splines_frames.indices.end(),
-                              pr.first)) {
+      bool listed = std::binary_search(args.clear_splines_frames.indices.begin(),
+                                       args.clear_splines_frames.indices.end(),
+                                       pr.first);
+      for (const auto& e : args.set_spline_bits.entries) {
+        listed = listed || e.frame == pr.first;
+      }
+      if (!listed) {
         fprintf(stderr,
                 "jxltran: --lf-global-chunk0-tail-trim-bytes: frame %" PRIuS
-                " must appear in --clear-splines-frames\n",
+                " must appear in --clear-splines-frames or --set-spline-bits\n",
                 pr.first);
         return 1;
       }
@@ -4410,13 +4524,15 @@ static int RunJxltran(int argc, const char* argv[]) {
       undo_rec.SetBoxPipelineNotReversible(
           "--container=no drops metadata boxes");
     }
-    if (args.NeedsClearSplinesFrames() && !args.NeedsLfGlobalChunk0TailTrim()) {
+    if ((args.NeedsClearSplinesFrames() || args.NeedsSetSplineBits()) &&
+        args.NeedsLfGlobalChunk0TailTrim()) {
       undo_rec.SetCodestreamNotReversible(
-          "standalone --clear-splines-frames (undo not emitted)");
+          "--lf-global-chunk0-tail-trim-bytes (undo helper)");
     }
-    if (args.NeedsSetFrameDurations()) {
+    if (args.NeedsSetFrameDurations() && args.NeedsKeepListedFrames()) {
       undo_rec.SetCodestreamNotReversible(
-          "operation not in undo scope (see WIP.md)");
+          "--set-frame-durations with --keep-listed-frames: undo frame indices "
+          "would refer to the pre-reorder codestream");
     }
   }
 
@@ -4426,6 +4542,7 @@ static int RunJxltran(int argc, const char* argv[]) {
       args.NeedsSetLfDcQuant() ||
       args.NeedsLfQuantRegionEdit() || args.NeedsSplinesSet() ||
       args.NeedsClearSplinesFrames() || args.NeedsLfGlobalChunk0TailTrim() ||
+      args.NeedsSetSplineBits() || args.NeedsTocPermutation() ||
       args.NeedsEpfIters() || args.NeedsEpfAmpScale() ||
       args.NeedsEpfUniformity() || args.NeedsLfSmoothing() ||
       args.NeedsLoopFilter() ||
@@ -4792,10 +4909,10 @@ static int RunJxltran(int argc, const char* argv[]) {
           return false;
         }
         if (args.file_out) {
-          if (spline_summary.replaced_existing_splines) {
-            undo_rec.SetCodestreamNotReversible(
-                "--set-splines-from replaced existing splines (undo not emitted)");
-          } else if (!spline_summary.added_on_spline_free.empty()) {
+          for (size_t fi : spline_summary.replaced_frames) {
+            undo_rec.NoteSplineBitsReplaced(parsed, orig_bytes, orig_size, fi);
+          }
+          if (!spline_summary.added_on_spline_free.empty()) {
             undo_rec.NoteSplinesAddedOnFrames(spline_summary.added_on_spline_free);
           }
         }
@@ -4961,7 +5078,8 @@ static int RunJxltran(int argc, const char* argv[]) {
       }
       if (args.group_order != jxltran::TocGroupOrderCli::kKeep) {
         if (args.file_out) {
-          undo_rec.CaptureTocBeforeGroupOrder(parsed, frame_sel);
+          undo_rec.CaptureTocBeforeGroupOrder(parsed, frame_sel, orig_bytes,
+                                              orig_size);
         }
         bool toc_changed = false;
         if (!jxltran::ApplyTocGroupOrder(&parsed, args.group_order, args.center_x,
@@ -4974,6 +5092,20 @@ static int RunJxltran(int argc, const char* argv[]) {
           undo_rec.FinalizeTocGroupOrderAfterApply(toc_changed);
         }
         if (toc_changed) wrote_anything = true;
+      }
+      if (args.NeedsTocPermutation()) {
+        bool toc_changed = false;
+        for (const auto& e : args.toc_permutation.entries) {
+          if (!jxltran::ApplyTocPermutationRestore(&parsed, e.frame, e.bytes,
+                                                   e.nbits, &toc_changed)) {
+            return false;
+          }
+        }
+        if (args.file_out) {
+          undo_rec.SetCodestreamNotReversible(
+              "--toc-permutation (undo helper)");
+        }
+        wrote_anything = true;
       }
       // Before --keep-listed-frames, so indices address input frames and a
       // retyped frame can legally become the last kept one.
@@ -5042,6 +5174,23 @@ static int RunJxltran(int argc, const char* argv[]) {
                 &parsed, args.clear_splines_frames.indices)) {
           return false;
         }
+        if (args.file_out) {
+          for (size_t fi : args.clear_splines_frames.indices) {
+            undo_rec.NoteSplineBitsReplaced(parsed, orig_bytes, orig_size, fi);
+          }
+        }
+        wrote_anything = true;
+      }
+      if (args.NeedsSetSplineBits()) {
+        for (const auto& e : args.set_spline_bits.entries) {
+          if (!jxltran::ApplySetSplineBits(&parsed, e.frame, e.bytes, e.nbits)) {
+            return false;
+          }
+          if (args.file_out) {
+            undo_rec.NoteSplineBitsReplaced(parsed, orig_bytes, orig_size,
+                                            e.frame);
+          }
+        }
         wrote_anything = true;
       }
       if (args.NeedsLfGlobalChunk0TailTrim()) {
@@ -5054,6 +5203,11 @@ static int RunJxltran(int argc, const char* argv[]) {
         wrote_anything = true;
       }
       if (args.NeedsSetFrameDurations()) {
+        if (args.file_out) {
+          for (const auto& pr : args.set_frame_durations.pairs) {
+            undo_rec.NoteFrameDurationBeforeChange(parsed, pr.first);
+          }
+        }
         if (!jxltran::ApplyFrameDurationOverrides(
                 &parsed, args.set_frame_durations.pairs)) {
           return false;

@@ -256,6 +256,9 @@ static bool ExtractStreamOrderBodyChunks(const uint8_t* orig, size_t orig_size,
   return br.ok();
 }
 
+static bool PatchLfGlobalChunk0(const FramedUnit& fu, size_t new_c0_bytes,
+                                std::vector<uint8_t>* c0);
+
 static bool BuildLfChunk0PhotonDcBody(const FramedUnit& fu, const uint8_t* orig,
                                       size_t orig_size, size_t body_src_abs_bit,
                                       std::vector<uint8_t>* out) {
@@ -287,52 +290,7 @@ static bool BuildLfChunk0PhotonDcBody(const FramedUnit& fu, const uint8_t* orig,
   }
   if (chunks.size() != n) return false;
   std::vector<uint8_t> c0 = chunks[p0];
-  if (fu.photon_noise_edit) {
-    const size_t noise_rel = PhotonNoiseRelInLfSection(fu, body_src_abs_bit);
-    std::vector<uint8_t> patched;
-    if (!SpliceLfPhotonNoise(c0, noise_rel, photon_db, fu.photon_noise_new_bytes,
-                             &patched)) {
-      fprintf(stderr,
-              "jxltran: LF DC quant / photon: photon noise splice in chunk0 "
-              "failed\n");
-      return false;
-    }
-    c0 = std::move(patched);
-  }
-  if (fu.lf_global_dc_quant_edit) {
-    const size_t dc_rel =
-        DcQuantRelAfterPhotonSplice(fu, fu.lf_global_dc_quant_rel_region_start);
-    std::vector<uint8_t> patched2;
-    if (!SpliceLfDcQuantRegion(
-            c0, dc_rel, fu.lf_global_dc_quant_rel_region_old_len_bits,
-            fu.lf_global_dc_quant_new_region_bits,
-            fu.lf_global_dc_quant_new_region_len_bits, 0, &patched2)) {
-      fprintf(stderr,
-              "jxltran: LF DC quant: splice in LF-global chunk0 failed\n");
-      return false;
-    }
-    c0 = std::move(patched2);
-  }
-  if (fu.lf_global_quantizer_edit) {
-    const size_t dc_st =
-        DcQuantRelAfterPhotonSplice(fu, fu.lf_global_dc_quant_rel_region_start);
-    const size_t dc_len_bits =
-        fu.lf_global_dc_quant_edit ? fu.lf_global_dc_quant_new_region_len_bits
-                                   : fu.lf_global_dc_quant_rel_region_old_len_bits;
-    const size_t q_rel = dc_st + dc_len_bits;
-    std::vector<uint8_t> patched3;
-    if (!SpliceLfDcQuantRegion(
-            c0, q_rel, fu.lf_global_quantizer_splice_old_len_bits,
-            fu.lf_global_quantizer_new_region_bits,
-            fu.lf_global_quantizer_new_region_len_bits,
-            fu.lf_global_quantizer_tail_pad_bits, &patched3,
-            fu.lf_global_quantizer_tail_trim_bits)) {
-      fprintf(stderr,
-              "jxltran: LF global scale: splice in LF-global chunk0 failed\n");
-      return false;
-    }
-    c0 = std::move(patched3);
-  }
+  if (!PatchLfGlobalChunk0(fu, fu.toc_decoded_sizes[p0], &c0)) return false;
   chunks[p0] = std::move(c0);
   out->clear();
   for (const auto& ch : chunks) {
@@ -389,6 +347,106 @@ static bool SpliceLfSplineEntropy(const std::vector<uint8_t>& chunk,
   const size_t written = bw.bit_pos();
   *out = bw.TakeBytes();
   return FitLfChunk0(out, written, new_chunk_total_bits);
+}
+
+// Applies the pending LF-global edits of |fu| (spline entropy, photon noise,
+// LF DC quant, quantizer) to |c0|, the original bytes of logical TOC section
+// 0. |new_c0_bytes| is that section's size in the output TOC. Offsets are
+// section-relative, so this works whatever stream slot carries the section.
+static bool PatchLfGlobalChunk0(const FramedUnit& fu, size_t new_c0_bytes,
+                                std::vector<uint8_t>* c0) {
+  const int64_t lf_extra_adj = LfChunk0PhotonDcExtraAdjustBytes(fu);
+  if (fu.spline_edit) {
+    if (fu.lf_global_dc_quant_edit || fu.lf_global_quantizer_edit) {
+      return false;
+    }
+    const size_t rel_start = fu.lf_global_spline_rel_start_bit;
+    const size_t rel_end = fu.lf_global_spline_rel_end_bit;
+    const int64_t spline_only_c0_bytes =
+        static_cast<int64_t>(new_c0_bytes) - lf_extra_adj;
+    if (spline_only_c0_bytes < 0 ||
+        spline_only_c0_bytes > static_cast<int64_t>(UINT32_MAX)) {
+      return false;
+    }
+    std::vector<uint8_t> out;
+    if (!SpliceLfSplineEntropy(
+            *c0, rel_start, rel_end, fu.spline_edit_new_mid_bytes,
+            fu.spline_edit_new_mid_bits,
+            static_cast<size_t>(spline_only_c0_bytes) * 8u, &out)) {
+      return false;
+    }
+    *c0 = std::move(out);
+    if (fu.photon_noise_edit) {
+      size_t noise_adj = 0;
+      if (!NoiseRelAfterSplineSplice(fu.lf_global_noise_lut_rel_bit, rel_start,
+                                     rel_end, fu.spline_edit_new_mid_bits,
+                                     &noise_adj)) {
+        fprintf(stderr,
+                "jxltran: spline+photon: noise LUT position overlaps spline "
+                "entropy\n");
+        return false;
+      }
+      if (!SpliceLfPhotonNoise(*c0, noise_adj, PhotonTocChunk0AdjustBytes(fu),
+                               fu.photon_noise_new_bytes, c0)) {
+        fprintf(stderr,
+                "jxltran: spline+photon: LF-global photon noise splice failed\n");
+        return false;
+      }
+    }
+    return true;
+  }
+  if (fu.photon_noise_edit) {
+    std::vector<uint8_t> patched;
+    if (!SpliceLfPhotonNoise(*c0, fu.lf_global_noise_lut_rel_bit,
+                             PhotonTocChunk0AdjustBytes(fu),
+                             fu.photon_noise_new_bytes, &patched)) {
+      fprintf(stderr,
+              "jxltran: LF DC quant / photon: photon noise splice in chunk0 "
+              "failed\n");
+      return false;
+    }
+    *c0 = std::move(patched);
+  }
+  if (fu.lf_global_dc_quant_edit) {
+    const size_t dc_rel =
+        DcQuantRelAfterPhotonSplice(fu, fu.lf_global_dc_quant_rel_region_start);
+    std::vector<uint8_t> patched2;
+    if (!SpliceLfDcQuantRegion(
+            *c0, dc_rel, fu.lf_global_dc_quant_rel_region_old_len_bits,
+            fu.lf_global_dc_quant_new_region_bits,
+            fu.lf_global_dc_quant_new_region_len_bits, 0, &patched2)) {
+      fprintf(stderr,
+              "jxltran: LF DC quant: splice in LF-global chunk0 failed\n");
+      return false;
+    }
+    *c0 = std::move(patched2);
+  }
+  if (fu.lf_global_quantizer_edit) {
+    const size_t dc_st =
+        DcQuantRelAfterPhotonSplice(fu, fu.lf_global_dc_quant_rel_region_start);
+    const size_t dc_len_bits =
+        fu.lf_global_dc_quant_edit ? fu.lf_global_dc_quant_new_region_len_bits
+                                   : fu.lf_global_dc_quant_rel_region_old_len_bits;
+    const size_t q_rel = dc_st + dc_len_bits;
+    std::vector<uint8_t> patched3;
+    if (!SpliceLfDcQuantRegion(
+            *c0, q_rel, fu.lf_global_quantizer_splice_old_len_bits,
+            fu.lf_global_quantizer_new_region_bits,
+            fu.lf_global_quantizer_new_region_len_bits,
+            fu.lf_global_quantizer_tail_pad_bits, &patched3,
+            fu.lf_global_quantizer_tail_trim_bits)) {
+      fprintf(stderr,
+              "jxltran: LF global scale: splice in LF-global chunk0 failed\n");
+      return false;
+    }
+    *c0 = std::move(patched3);
+  }
+  return true;
+}
+
+static bool HasLfGlobalChunk0Edit(const FramedUnit& fu) {
+  return fu.spline_edit || fu.photon_noise_edit || fu.lf_global_dc_quant_edit ||
+         fu.lf_global_quantizer_edit;
 }
 
 static bool BuildSplineStreamOrderBody(const FramedUnit& fu, const uint8_t* orig,
@@ -449,40 +507,8 @@ static bool BuildSplineStreamOrderBody(const FramedUnit& fu, const uint8_t* orig
   if (chunks.size() != n) {
     return false;
   }
-  const size_t rel_start = fu.lf_global_spline_rel_start_bit;
-  const size_t rel_end = fu.lf_global_spline_rel_end_bit;
-  const int64_t spline_only_c0_bytes =
-      static_cast<int64_t>(fu.toc_decoded_sizes[p0]) - lf_extra_adj;
-  if (spline_only_c0_bytes < 0 ||
-      spline_only_c0_bytes > static_cast<int64_t>(UINT32_MAX)) {
+  if (!PatchLfGlobalChunk0(fu, fu.toc_decoded_sizes[p0], &chunks[p0])) {
     return false;
-  }
-  const size_t spline_only_c0_bits =
-      static_cast<size_t>(static_cast<uint32_t>(spline_only_c0_bytes)) * 8u;
-  std::vector<uint8_t> new_p0;
-  if (!SpliceLfSplineEntropy(
-          chunks[p0], rel_start, rel_end, fu.spline_edit_new_mid_bytes,
-          fu.spline_edit_new_mid_bits, spline_only_c0_bits, &new_p0)) {
-    return false;
-  }
-  chunks[p0] = std::move(new_p0);
-  if (fu.photon_noise_edit) {
-    const size_t noise_rel0 = PhotonNoiseRelInLfSection(fu, body_src_abs_bit);
-    size_t noise_adj = 0;
-    if (!NoiseRelAfterSplineSplice(noise_rel0, rel_start, rel_end,
-                                   fu.spline_edit_new_mid_bits, &noise_adj)) {
-      fprintf(stderr,
-              "jxltran: spline+photon: noise LUT position overlaps spline entropy "
-              "(TOC permutation path)\n");
-      return false;
-    }
-    if (!SpliceLfPhotonNoise(chunks[p0], noise_adj, PhotonTocChunk0AdjustBytes(fu),
-                             fu.photon_noise_new_bytes, &chunks[p0])) {
-      fprintf(stderr,
-              "jxltran: spline+photon: LF-global photon noise splice failed (TOC "
-              "permutation path)\n");
-      return false;
-    }
   }
   out->clear();
   for (size_t s = 0; s < n; ++s) {
@@ -536,23 +562,13 @@ static bool BuildTocShuffleBody(const FramedUnit& fu, const uint8_t* orig,
     }
     new_chunks.emplace_back(chunks[old_s]);
   }
-  if (fu.photon_noise_edit) {
+  if (HasLfGlobalChunk0Edit(fu)) {
     size_t p0 = 0;
-    if (!PhysicalStreamIndexForLogical0(fu, &p0) || p0 >= new_chunks.size()) {
-      fprintf(stderr,
-              "jxltran: TOC shuffle: invalid TOC for photon noise splice\n");
+    if (!PhysicalStreamIndexForLogical0(fu, &p0) || p0 >= new_chunks.size() ||
+        !PatchLfGlobalChunk0(fu, fu.toc_decoded_sizes[p0], &new_chunks[p0])) {
+      fprintf(stderr, "jxltran: TOC shuffle: LF-global section splice failed\n");
       return false;
     }
-    const size_t noise_rel = PhotonNoiseRelInLfSection(fu, body_src_abs_bit);
-    const int64_t db = fu.photon_noise_delta_bytes;
-    std::vector<uint8_t> patched;
-    if (!SpliceLfPhotonNoise(new_chunks[p0], noise_rel, db,
-                             fu.photon_noise_new_bytes, &patched)) {
-      fprintf(stderr,
-              "jxltran: TOC shuffle: photon noise LF-global splice failed\n");
-      return false;
-    }
-    new_chunks[p0] = std::move(patched);
   }
   out->clear();
   for (const auto& ch : new_chunks) {
@@ -588,22 +604,6 @@ static bool BuildStripPermPhotonBody(const FramedUnit& fu, const uint8_t* orig,
   }
   const std::vector<uint32_t>& stream_sz = fu.toc_strip_stream_sizes;
   const std::vector<size_t>& inv = fu.toc_strip_logical_to_stream;
-  const int64_t db = fu.photon_noise_delta_bytes;
-
-  uint64_t sum_stream = 0;
-  for (uint32_t sz : stream_sz) sum_stream += static_cast<uint64_t>(sz);
-  const int64_t delta_bits = static_cast<int64_t>(db) * 8;
-  const int64_t new_bits = static_cast<int64_t>(fu.body_bit_length);
-  if (new_bits < delta_bits) return false;
-  const uint64_t old_body_bytes =
-      static_cast<uint64_t>((new_bits - delta_bits) / 8);
-  if (sum_stream != old_body_bytes) {
-    fprintf(stderr,
-            "jxltran: TOC strip: TOC byte sum %" PRIuS " != original body %" PRIuS
-            "\n",
-            static_cast<size_t>(sum_stream), static_cast<size_t>(old_body_bytes));
-    return false;
-  }
   std::vector<std::vector<uint8_t>> chunks;
   if (!ExtractStreamOrderBodyChunks(orig, orig_size, body_src_abs_bit, stream_sz,
                                     &chunks)) {
@@ -613,15 +613,13 @@ static bool BuildStripPermPhotonBody(const FramedUnit& fu, const uint8_t* orig,
   if (chunks.size() != n) return false;
   std::vector<uint8_t> body;
   if (!ConcatLogicalOrderBody(chunks, inv, n, &body)) return false;
-  if (fu.photon_noise_edit) {
-    const size_t noise_rel = PhotonNoiseRelInLfSection(fu, body_src_abs_bit);
+  if (HasLfGlobalChunk0Edit(fu)) {
     if (inv[0] >= chunks.size()) return false;
     const size_t l0_bytes = chunks[inv[0]].size();
     if (body.size() < l0_bytes) return false;
     std::vector<uint8_t> l0(body.begin(), body.begin() + l0_bytes);
-    if (!SpliceLfPhotonNoise(l0, noise_rel, db, fu.photon_noise_new_bytes, &l0)) {
-      fprintf(stderr,
-              "jxltran: TOC strip: photon noise LF-global bit splice failed\n");
+    if (!PatchLfGlobalChunk0(fu, fu.toc_decoded_sizes[0], &l0)) {
+      fprintf(stderr, "jxltran: TOC strip: LF-global section splice failed\n");
       return false;
     }
     body.erase(body.begin(), body.begin() + l0_bytes);
@@ -984,6 +982,13 @@ bool WriteCodestream(const ParsedCodestream& cs, const uint8_t* original,
                   "jxltran: failed to re-encode TOC (strip permutation)\n");
           return false;
         }
+      } else if (perm_nonempty && fu.toc_perm_restore_nbits > 0 &&
+                 fu.toc_perm == fu.toc_perm_restore &&
+                 fu.toc_decoded_sizes.size() == fu.toc_perm.size()) {
+        bw.AppendBitsRange(fu.toc_perm_restore_bits.data(), 0,
+                           fu.toc_perm_restore_nbits);
+        bw.ZeroPadToByte();
+        if (!WriteTocSizeList(bw, fu.toc_decoded_sizes)) return false;
       } else if (shuffle_body) {
         if (!WriteDecodedTocFromFuLogicalAtStreamPerm(
                 bw, toc_phase, fu.toc_perm, fu.toc_decoded_sizes)) {

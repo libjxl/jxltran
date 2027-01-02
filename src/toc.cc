@@ -347,6 +347,18 @@ bool TocPermLehmerNaturalToStreamFromLogicalAtStream(
   return true;
 }
 
+bool DecodeTocPermutationBits(const std::vector<uint8_t>& bytes, size_t nbits,
+                              size_t n, std::vector<uint32_t>* logical_at_stream) {
+  if (n == 0 || nbits < 2 || bytes.size() != (nbits + 7) / 8) return false;
+  BitReader br(bytes.data(), bytes.size());
+  if (!br.ReadBool()) return false;
+  std::vector<uint32_t> natural_to_stream;
+  if (!DecodeTocPermutation(br, n, &natural_to_stream)) return false;
+  if (!br.ok() || br.pos() != nbits) return false;
+  return TocPermLogicalAtStreamFromLehmerNaturalToStream(natural_to_stream, n,
+                                                         logical_at_stream);
+}
+
 bool WriteDecodedToc(BitWriter& bw, size_t /*header_bits_mod8*/,
                      const std::vector<uint32_t>& perm_u32,
                      const std::vector<uint32_t>& sizes_u32) {

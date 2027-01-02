@@ -16,6 +16,7 @@
 #include "codestream.h"
 #include "frame_header.h"
 #include "printf_macros.h"
+#include "toc.h"
 
 namespace jxltran {
 
@@ -102,7 +103,13 @@ static bool StripTocPermutationOnFrame(FramedUnit* fu) {
     fprintf(stderr, "jxltran: TOC permutation/size count mismatch\n");
     return false;
   }
-  fu->toc_strip_stream_sizes = fu->toc_decoded_sizes;
+  // Stream-slot sizes of the source body (pending LF-global edits removed).
+  if (!ShuffleBodyStreamSizesAsInOriginal(*fu, fu->toc_decoded_sizes,
+                                          &fu->toc_strip_stream_sizes)) {
+    fprintf(stderr,
+            "jxltran: TOC strip: could not derive source section sizes\n");
+    return false;
+  }
   std::vector<size_t> inv;
   if (!InvertStreamPermutation(fu->toc_perm, &inv)) {
     fprintf(stderr, "jxltran: invalid TOC permutation\n");
@@ -252,6 +259,10 @@ static bool BuildLibjxlMovePermutation(const FrameTocMetrics& tm, int64_t center
   return true;
 }
 
+static bool ApplyStreamOrderOnFrame(
+    FramedUnit* fu, const std::vector<size_t>& logical_at_target_stream,
+    bool* mutated);
+
 static bool ApplyCenterFirstOnFrame(FramedUnit* fu, const FrameTocMetrics& tm,
                                     int64_t center_x, int64_t center_y,
                                     const std::vector<size_t>* custom_ac_order,
@@ -298,7 +309,19 @@ static bool ApplyCenterFirstOnFrame(FramedUnit* fu, const FrameTocMetrics& tm,
     }
     logical_at_target_stream[d] = logical;
   }
+  return ApplyStreamOrderOnFrame(fu, logical_at_target_stream, mutated);
+}
 
+// Reorders the body sections of |fu| so that stream slot s carries logical
+// section |logical_at_target_stream[s]| (a permutation of 0..n-1).
+static bool ApplyStreamOrderOnFrame(
+    FramedUnit* fu, const std::vector<size_t>& logical_at_target_stream,
+    bool* mutated) {
+  const size_t n = fu->toc_decoded_sizes.size();
+  if (logical_at_target_stream.size() != n) {
+    fprintf(stderr, "jxltran: --group_order: invalid move permutation\n");
+    return false;
+  }
   const std::vector<uint32_t> src_sizes = fu->toc_decoded_sizes;
   const std::vector<uint32_t> old_perm = fu->toc_perm;
   auto old_stream_for_logical = [&](size_t logical) -> size_t {
@@ -347,6 +370,13 @@ static bool ApplyCenterFirstOnFrame(FramedUnit* fu, const FrameTocMetrics& tm,
     new_perm[new_s] = static_cast<uint32_t>(logical);
   }
 
+  std::vector<uint32_t> shuffle_src_sizes;
+  if (!ShuffleBodyStreamSizesAsInOriginal(*fu, src_sizes, &shuffle_src_sizes)) {
+    fprintf(stderr,
+            "jxltran: --group_order: could not derive stream chunk sizes from "
+            "source codestream\n");
+    return false;
+  }
   fu->toc_decoded_sizes = std::move(new_sizes);
   fu->toc_perm = std::move(new_perm);
   fu->toc_bits_before_sizes = 0;
@@ -354,13 +384,7 @@ static bool ApplyCenterFirstOnFrame(FramedUnit* fu, const FrameTocMetrics& tm,
   fu->toc_strip_stream_sizes.clear();
   fu->toc_strip_logical_to_stream.clear();
 
-  if (!ShuffleBodyStreamSizesAsInOriginal(*fu, src_sizes,
-                                           &fu->toc_body_shuffle_src_sizes)) {
-    fprintf(stderr,
-            "jxltran: --group_order: could not derive stream chunk sizes from "
-            "source codestream (pending photon/spline LF-global edit?)\n");
-    return false;
-  }
+  fu->toc_body_shuffle_src_sizes = std::move(shuffle_src_sizes);
   fu->toc_body_stream_shuffle = std::move(shuffle);
   if (mutated != nullptr) {
     *mutated = true;
@@ -460,6 +484,47 @@ bool ApplyTocGroupOrder(ParsedCodestream* cs, TocGroupOrderCli order,
       }
     }
   }
+  return true;
+}
+
+bool ApplyTocPermutationRestore(ParsedCodestream* cs, size_t fi,
+                                const std::vector<uint8_t>& bytes, size_t nbits,
+                                bool* any_mutation) {
+  if (fi >= cs->frames.size()) {
+    fprintf(stderr,
+            "jxltran: --toc-permutation: frame %" PRIuS " is out of range\n", fi);
+    return false;
+  }
+  FramedUnit& fu = cs->frames[fi];
+  const size_t n = fu.toc_decoded_sizes.size();
+  if (n <= 1 || fu.toc_strip_perm_reorder) {
+    fprintf(stderr,
+            "jxltran: --toc-permutation: frame %" PRIuS " has no multi-section "
+            "TOC to reorder\n",
+            fi);
+    return false;
+  }
+  if (nbits == 0) {
+    if (!fu.toc_perm.empty() && any_mutation != nullptr) *any_mutation = true;
+    return StripTocPermutationOnFrame(&fu);
+  }
+  std::vector<uint32_t> perm;
+  if (!DecodeTocPermutationBits(bytes, nbits, n, &perm)) {
+    fprintf(stderr,
+            "jxltran: --toc-permutation: frame %" PRIuS ": bits do not decode "
+            "to a permutation of %" PRIuS " sections\n",
+            fi, n);
+    return false;
+  }
+  fu.toc_body_stream_shuffle.clear();
+  fu.toc_body_shuffle_src_sizes.clear();
+  std::vector<size_t> target(perm.begin(), perm.end());
+  bool m = false;
+  if (!ApplyStreamOrderOnFrame(&fu, target, &m)) return false;
+  if (m && any_mutation != nullptr) *any_mutation = true;
+  fu.toc_perm_restore = std::move(perm);
+  fu.toc_perm_restore_bits = bytes;
+  fu.toc_perm_restore_nbits = nbits;
   return true;
 }
 

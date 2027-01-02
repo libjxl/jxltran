@@ -156,6 +156,9 @@ Edits to **per-frame** codestream fields: blend parameters, animation tick durat
 | `--set-lf-chan-corr` | `SPEC` \| `FRAME:SPEC[,…]` | VarDCT: set the LfChannelCorrelation bundle exactly: `default` or `CF/BX/BB/XLF/BLF[/sN]` (colour_factor, F16 base correlations as 4 hex digits, x/b_factor_lf, optional U32 selector). Undo commands of **`--saturation`** use this. |
 | `--set-photon-noise-iso` | `ISO` | Rewrite synthetic photon-noise LUT from an ISO-like model (`0` clears). |
 | `--set-splines-from` | `FILE` | Replace or insert LF-global splines from text (`FILE`); see restrictions in **`--help`**. |
+| `--clear-splines-frames` | `LIST` | Remove the splines of the listed frames. |
+| `--set-spline-bits` | `F:NBITS:HEX,…` | Replace a frame's spline entropy bits verbatim (`NBITS` 0 removes them); emitted by the reversible undo of spline edits. |
+| `--toc-permutation` | `F:NBITS:HEX,…` | Restore a frame's TOC section order from its stored permutation bits (`NBITS` 0 removes the permutation); emitted by the reversible undo of **`--group_order`**. |
 
 ### Undo
 

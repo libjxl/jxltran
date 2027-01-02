@@ -70,6 +70,11 @@ struct FramedUnit {
   // Bits from the start of the TOC through the end of the permutation
   // (flag + entropy-coded Lehmer code), before the byte padding.
   size_t toc_perm_end_bits = 0;
+  // Set by --toc-permutation: while |toc_perm| equals |toc_perm_restore|, the
+  // writer emits these permutation bits (flag + Lehmer entropy) verbatim.
+  std::vector<uint32_t> toc_perm_restore;
+  std::vector<uint8_t> toc_perm_restore_bits;
+  size_t toc_perm_restore_nbits = 0;
 
   // Photon-noise DC-global splice (see ApplyPhotonNoiseIso). Patch point is an
   // absolute codestream bit index (from first codestream byte = bit 0).

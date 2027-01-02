@@ -57,6 +57,12 @@ bool TocPermLehmerNaturalToStreamFromLogicalAtStream(
     const std::vector<uint32_t>& logical_at_stream, size_t n,
     std::vector<uint32_t>* natural_to_stream_out);
 
+// Decodes |nbits| bits (permutation flag, which must be set, plus the
+// entropy-coded Lehmer code, LSB-first) into the stream-slot -> logical
+// section permutation of an |n|-entry TOC.
+bool DecodeTocPermutationBits(const std::vector<uint8_t>& bytes, size_t nbits,
+                              size_t n, std::vector<uint32_t>* logical_at_stream);
+
 // Writes only the U32-encoded section sizes and final byte padding (same as
 // the tail of ReadFullToc after the permutation prefix).
 bool WriteTocSizeList(BitWriter& bw, const std::vector<uint32_t>& sizes);

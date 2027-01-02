@@ -40,6 +40,9 @@ struct FramedUnitTocSnapshot {
   std::vector<size_t> toc_strip_logical_to_stream;
   std::vector<size_t> toc_body_stream_shuffle;
   std::vector<uint32_t> toc_body_shuffle_src_sizes;
+  // Original permutation bits (flag + Lehmer entropy), for the undo.
+  std::vector<uint8_t> toc_perm_bits;
+  size_t toc_perm_nbits = 0;
 };
 
 void CopyFramedUnitTocSnapshot(const FramedUnit& fu, FramedUnitTocSnapshot* snap);
@@ -66,6 +69,14 @@ bool ApplyTocGroupOrder(ParsedCodestream* cs, TocGroupOrderCli order,
                         const std::vector<size_t>* custom_ac_order,
                         const std::vector<size_t>* only_frames,
                         bool* any_mutation);
+
+// Puts frame |frame_index|'s sections in the stream order given by the TOC
+// permutation bits |bytes| (|nbits| bits: permutation flag + Lehmer entropy,
+// as stored) and writes those bits verbatim; |nbits| == 0 strips the
+// permutation. Exact restore for the reversible undo of --group_order.
+bool ApplyTocPermutationRestore(ParsedCodestream* cs, size_t frame_index,
+                                const std::vector<uint8_t>& bytes, size_t nbits,
+                                bool* any_mutation);
 
 }  // namespace jxltran
 

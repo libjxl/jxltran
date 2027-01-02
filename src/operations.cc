@@ -1124,7 +1124,7 @@ static bool SplineEditLfChunk0SplicePayloadBits(const FramedUnit& fu,
   const size_t body_end_orig = a0 + old_body_bits;
   const size_t s0 = fu.lf_global_spline_region_abs_start_bit;
   const size_t s1 = fu.lf_global_spline_region_abs_end_bit;
-  if (s0 < a0 || s1 < s0 || s1 > body_end_orig) {
+  if (s1 < s0 || s1 > body_end_orig) {
     return false;
   }
   size_t p0 = 0;
@@ -1147,13 +1147,16 @@ static bool SplineEditLfChunk0SplicePayloadBits(const FramedUnit& fu,
       old_c0_bytes_i > static_cast<int64_t>(UINT32_MAX)) {
     return false;
   }
-  const size_t chunk0_end_abs =
-      a0 + static_cast<size_t>(static_cast<uint32_t>(old_c0_bytes_i)) * 8u;
-  if (s1 > chunk0_end_abs) {
+  // Section-relative, so this also holds when section 0 is not the first
+  // stream slot of the source body (TOC permutation stripped on this pass).
+  const size_t old_c0_bits =
+      static_cast<size_t>(static_cast<uint32_t>(old_c0_bytes_i)) * 8u;
+  const size_t r0 = fu.lf_global_spline_rel_start_bit;
+  const size_t r1 = fu.lf_global_spline_rel_end_bit;
+  if (r1 < r0 || r1 > old_c0_bits) {
     return false;
   }
-  *payload_bits_out =
-      (s0 - a0) + fu.spline_edit_new_mid_bits + (chunk0_end_abs - s1);
+  *payload_bits_out = r0 + fu.spline_edit_new_mid_bits + (old_c0_bits - r1);
   return true;
 }
 
@@ -2806,12 +2809,89 @@ static bool ReadPathToString(const char* path, std::string* out) {
   return true;
 }
 
+// Replaces the LF-global spline entropy span of |fu| (empty when the frame has
+// no splines) with |new_bits| bits of |new_mid| and schedules the splice: body
+// growth padded to whole bytes, TOC section 0 size updated.
+static bool SpliceSplineEntropyBits(FramedUnit& fu, std::vector<uint8_t> new_mid,
+                                    size_t new_bits, const char* opt) {
+  const int64_t old_span_bits = static_cast<int64_t>(
+      fu.lf_global_spline_region_abs_end_bit -
+      fu.lf_global_spline_region_abs_start_bit);
+  const int64_t new_span_bits = static_cast<int64_t>(new_bits);
+  const int64_t delta_content = new_span_bits - old_span_bits;
+  const int64_t old_body_bits =
+      static_cast<int64_t>(fu.body_bit_length);
+  const int64_t new_body_core = old_body_bits + delta_content;
+  if (new_body_core < 0) {
+    fprintf(stderr,
+            "jxltran: %s: spline edit would make negative body length\n",
+            opt);
+    return false;
+  }
+  // Byte-align the whole frame body: pad with 0..7 zero bits. We do not parse
+  // the entire LF-global bundle, so trailing bits in the last body byte may
+  // already have been encoder padding—we cannot subtract those. Worst case we
+  // add ~one redundant byte on top of what a full decoder would need.
+  int64_t phase_mod = new_body_core % 8;
+  if (phase_mod < 0) {
+    phase_mod += 8;
+  }
+  const int64_t body_tail_pad = (8 - phase_mod) % 8;
+  const int64_t delta_bits = delta_content + body_tail_pad;
+  fu.spline_edit = true;
+  fu.spline_edit_new_mid_bytes = std::move(new_mid);
+  fu.spline_edit_new_mid_bits = new_bits;
+  fu.spline_edit_delta_bits = delta_bits;
+  fu.spline_edit_toc_reencode =
+      !fu.toc_perm.empty() && fu.spline_edit_delta_bits != 0;
+
+  fu.body_bit_length = static_cast<size_t>(
+      static_cast<int64_t>(fu.body_bit_length) + delta_bits);
+  if (!fu.toc_decoded_sizes.empty()) {
+    size_t p0 = 0;
+    if (fu.toc_perm.empty()) {
+      p0 = 0;
+    } else {
+      bool found = false;
+      for (size_t p = 0; p < fu.toc_perm.size(); ++p) {
+        if (fu.toc_perm[p] == 0) {
+          p0 = p;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        fprintf(stderr, "jxltran: %s: invalid TOC permutation\n", opt);
+        return false;
+      }
+    }
+    const int64_t dbytes = delta_bits / 8;
+    const int64_t ns0 =
+        static_cast<int64_t>(fu.toc_decoded_sizes[p0]) + dbytes;
+    if (ns0 < 0 || ns0 > UINT32_MAX) {
+      fprintf(stderr,
+              "jxltran: %s: DC global section size invalid\n", opt);
+      return false;
+    }
+    fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(ns0);
+    if (!EnsureSplineEditLfChunk0Budget(&fu)) {
+      fprintf(stderr,
+              "jxltran: %s: LF-global TOC budget does not match spline "
+              "splice (internal)\n",
+              opt);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool ApplySplinesFromFile(ParsedCodestream* cs, const char* path,
                           const std::vector<size_t>* only_frames,
                           SplinesApplySummary* summary) {
   if (summary != nullptr) {
     summary->added_on_spline_free.clear();
     summary->replaced_existing_splines = false;
+    summary->replaced_frames.clear();
   }
   std::string text;
   if (!ReadPathToString(path, &text)) {
@@ -2859,6 +2939,7 @@ bool ApplySplinesFromFile(ParsedCodestream* cs, const char* path,
     if (had_splines) {
       if (summary != nullptr) {
         summary->replaced_existing_splines = true;
+        summary->replaced_frames.push_back(fi);
       }
       if (fu.lf_global_spline_region_abs_start_bit >=
           fu.lf_global_spline_region_abs_end_bit) {
@@ -2879,13 +2960,6 @@ bool ApplySplinesFromFile(ParsedCodestream* cs, const char* path,
       }
       fu.frame.flags |= kFrameFlagSplines;
     }
-    if (fu.toc_strip_perm_reorder) {
-      fprintf(stderr,
-              "jxltran: --set-splines-from: incompatible with stripped TOC "
-              "permutation (frame %" PRIuS ")\n",
-              fi);
-      return false;
-    }
 
     const uint32_t canvas_w = cs->image.size.width;
     const uint32_t canvas_h = cs->image.size.height;
@@ -2905,76 +2979,11 @@ bool ApplySplinesFromFile(ParsedCodestream* cs, const char* path,
       return false;
     }
 
-    const int64_t old_span_bits = static_cast<int64_t>(
-        fu.lf_global_spline_region_abs_end_bit -
-        fu.lf_global_spline_region_abs_start_bit);
-    const int64_t new_span_bits = static_cast<int64_t>(enc_bits);
-    const int64_t delta_content = new_span_bits - old_span_bits;
-    const int64_t old_body_bits =
-        static_cast<int64_t>(fu.body_bit_length);
-    const int64_t new_body_core = old_body_bits + delta_content;
-    if (new_body_core < 0) {
-      fprintf(stderr,
-              "jxltran: --set-splines-from: frame %" PRIuS " spline edit would "
-              "make negative body length\n",
-              fi);
+    if (!SpliceSplineEntropyBits(fu, std::move(enc), enc_bits,
+                                 "--set-splines-from")) {
       return false;
     }
-    // Byte-align the whole frame body: pad with 0..7 zero bits. We do not parse
-    // the entire LF-global bundle, so trailing bits in the last body byte may
-    // already have been encoder padding—we cannot subtract those. Worst case we
-    // add ~one redundant byte on top of what a full decoder would need.
-    int64_t phase_mod = new_body_core % 8;
-    if (phase_mod < 0) {
-      phase_mod += 8;
-    }
-    const int64_t body_tail_pad = (8 - phase_mod) % 8;
-    const int64_t delta_bits = delta_content + body_tail_pad;
-    fu.spline_edit = true;
-    fu.spline_edit_new_mid_bytes = std::move(enc);
-    fu.spline_edit_new_mid_bits = enc_bits;
-    fu.spline_edit_delta_bits = delta_bits;
-    fu.spline_edit_toc_reencode =
-        !fu.toc_perm.empty() && fu.spline_edit_delta_bits != 0;
     fu.lf_global_splines = std::move(spl);
-
-    fu.body_bit_length = static_cast<size_t>(
-        static_cast<int64_t>(fu.body_bit_length) + delta_bits);
-    if (!fu.toc_decoded_sizes.empty()) {
-      size_t p0 = 0;
-      if (fu.toc_perm.empty()) {
-        p0 = 0;
-      } else {
-        bool found = false;
-        for (size_t p = 0; p < fu.toc_perm.size(); ++p) {
-          if (fu.toc_perm[p] == 0) {
-            p0 = p;
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          fprintf(stderr, "jxltran: --set-splines-from: invalid TOC permutation\n");
-          return false;
-        }
-      }
-      const int64_t dbytes = delta_bits / 8;
-      const int64_t ns0 =
-          static_cast<int64_t>(fu.toc_decoded_sizes[p0]) + dbytes;
-      if (ns0 < 0 || ns0 > UINT32_MAX) {
-        fprintf(stderr,
-                "jxltran: --set-splines-from: DC global section size invalid\n");
-        return false;
-      }
-      fu.toc_decoded_sizes[p0] = static_cast<uint32_t>(ns0);
-      if (!EnsureSplineEditLfChunk0Budget(&fu)) {
-        fprintf(stderr,
-                "jxltran: --set-splines-from: frame %" PRIuS " LF-global TOC budget "
-                "does not match spline splice (internal)\n",
-                fi);
-        return false;
-      }
-    }
     if (summary != nullptr && !had_splines) {
       summary->added_on_spline_free.emplace_back(fi, fu.spline_edit_delta_bits);
     }
@@ -3010,13 +3019,6 @@ bool ApplyRemoveSplinesAddOnly(ParsedCodestream* cs, size_t fi,
     fprintf(stderr,
             "jxltran: --clear-splines-frames: spline entropy span unknown for frame "
             "%" PRIuS " (LF-global prefix not parsed)\n",
-            fi);
-    return false;
-  }
-  if (fu.toc_strip_perm_reorder) {
-    fprintf(stderr,
-            "jxltran: --clear-splines-frames: incompatible with stripped TOC "
-            "permutation (frame %" PRIuS ")\n",
             fi);
     return false;
   }
@@ -3144,6 +3146,45 @@ bool ApplyClearSplinesOnFrames(ParsedCodestream* cs,
   return true;
 }
 
+bool ApplySetSplineBits(ParsedCodestream* cs, size_t fi,
+                        const std::vector<uint8_t>& bytes, size_t nbits) {
+  if (nbits == 0) {
+    return ApplyRemoveSplinesAddOnly(cs, fi);
+  }
+  if (fi >= cs->frames.size()) {
+    fprintf(stderr,
+            "jxltran: --set-spline-bits: frame %" PRIuS " is out of range\n", fi);
+    return false;
+  }
+  FramedUnit& fu = cs->frames[fi];
+  if (!IsRegularOrSkipProgressive(fu) || !fu.lf_global_spline_region_valid) {
+    fprintf(stderr,
+            "jxltran: --set-spline-bits: frame %" PRIuS " is not a regular frame "
+            "with a parsed LF-global prefix\n",
+            fi);
+    return false;
+  }
+  if (bytes.size() != (nbits + 7) / 8) {
+    fprintf(stderr, "jxltran: --set-spline-bits: bit count does not match data\n");
+    return false;
+  }
+  const bool had_splines = (fu.frame.flags & kFrameFlagSplines) != 0;
+  if (had_splines != (fu.lf_global_spline_region_abs_start_bit <
+                      fu.lf_global_spline_region_abs_end_bit)) {
+    fprintf(stderr,
+            "jxltran: --set-spline-bits: frame %" PRIuS " has an inconsistent "
+            "spline span\n",
+            fi);
+    return false;
+  }
+  if (!SpliceSplineEntropyBits(fu, bytes, nbits, "--set-spline-bits")) {
+    return false;
+  }
+  fu.frame.flags |= kFrameFlagSplines;
+  fu.lf_global_splines.reset();
+  return true;
+}
+
 uint8_t ComputeLfGlobalChunk0TailPaddingTrimBytes(
     const uint8_t* long_cs, size_t long_sz, const ParsedCodestream& long_parsed,
     const uint8_t* ref_cs, size_t ref_sz, const ParsedCodestream& ref_parsed,
@@ -3211,20 +3252,20 @@ bool ApplyLfGlobalPhysicalChunk0TailTrim(ParsedCodestream* cs, size_t fi,
     return false;
   }
   FramedUnit& fu = cs->frames[fi];
-  const bool spline_clear_tail =
-      fu.spline_edit && fu.spline_edit_new_mid_bits == 0;
+  const bool spline_clear_tail = fu.spline_edit;
   const bool quantizer_scale_tail = fu.lf_global_quantizer_edit;
   if (!spline_clear_tail && !quantizer_scale_tail) {
     fprintf(stderr,
             "jxltran: --lf-global-chunk0-tail-trim-bytes: frame %" PRIuS " must "
-            "follow --clear-splines-frames or --lf-global-scale on the same pass\n",
+            "follow --clear-splines-frames, --set-spline-bits or --lf-global-scale on "
+            "the same pass\n",
             fi);
     return false;
   }
-  if (fu.toc_decoded_sizes.empty() || fu.toc_strip_perm_reorder) {
+  if (fu.toc_decoded_sizes.empty()) {
     fprintf(stderr,
             "jxltran: --lf-global-chunk0-tail-trim-bytes: frame %" PRIuS " has no "
-            "TOC sizes or uses stripped TOC permutation\n",
+            "TOC sizes\n",
             fi);
     return false;
   }

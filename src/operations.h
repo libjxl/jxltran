@@ -310,6 +310,8 @@ struct SplinesApplySummary {
   // exact body growth including LF-global tail padding); verify undo negates it.
   std::vector<std::pair<size_t, int64_t>> added_on_spline_free;
   bool replaced_existing_splines = false;
+  // Frames whose existing spline bundle was replaced.
+  std::vector<size_t> replaced_frames;
 };
 
 // Replace or insert LF-global spline entropy from a text file (see
@@ -344,6 +346,12 @@ bool ApplyRemoveSplinesAddOnly(ParsedCodestream* cs, size_t frame_index,
 // |ApplyRemoveSplinesAddOnly|). Indices need not be sorted.
 bool ApplyClearSplinesOnFrames(ParsedCodestream* cs,
                                const std::vector<size_t>& frame_indices);
+
+// Replaces frame |frame_index|'s LF-global spline entropy with |nbits| bits of
+// |bytes| (LSB-first, as stored in the codestream); |nbits| == 0 removes the
+// splines. Exact restore for the reversible undo of spline replacement.
+bool ApplySetSplineBits(ParsedCodestream* cs, size_t frame_index,
+                        const std::vector<uint8_t>& bytes, size_t nbits);
 
 // After |ApplyRemoveSplinesAddOnly| in the same pass, shrink the physical TOC
 // stream slot that carries logical LF-global (section 0) by |trim_bytes|
