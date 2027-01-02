@@ -348,6 +348,24 @@ static bool BuildLfChunk0PhotonDcBody(const FramedUnit& fu, const uint8_t* orig,
   return true;
 }
 
+// Fits spliced LF-global section 0 bytes to |target_bits| (whole bytes): pads
+// with zero bits, or drops trailing bytes when they are all zero (padding that
+// an earlier spline insert appended; see --lf-global-chunk0-tail-trim-bytes).
+static bool FitLfChunk0(std::vector<uint8_t>* bytes, size_t payload_bits,
+                        size_t target_bits) {
+  if (target_bits % 8u != 0) return false;
+  const size_t target_bytes = target_bits / 8u;
+  if (target_bits >= payload_bits) {
+    bytes->resize(target_bytes, 0);
+    return true;
+  }
+  for (size_t i = target_bytes; i < bytes->size(); ++i) {
+    if ((*bytes)[i] != 0) return false;
+  }
+  bytes->resize(target_bytes);
+  return true;
+}
+
 static bool SpliceLfSplineEntropy(const std::vector<uint8_t>& chunk,
                                   size_t rel_start_bit, size_t rel_end_bit_excl,
                                   const std::vector<uint8_t>& new_mid,
@@ -369,14 +387,8 @@ static bool SpliceLfSplineEntropy(const std::vector<uint8_t>& chunk,
   bw.AppendBitsRange(chunk.data(), rel_end_bit_excl,
                      chunk_bits - rel_end_bit_excl);
   const size_t written = bw.bit_pos();
-  if (new_chunk_total_bits < written) {
-    return false;
-  }
-  for (size_t z = written; z < new_chunk_total_bits; ++z) {
-    bw.WriteBits(1, 0);
-  }
   *out = bw.TakeBytes();
-  return true;
+  return FitLfChunk0(out, written, new_chunk_total_bits);
 }
 
 static bool BuildSplineStreamOrderBody(const FramedUnit& fu, const uint8_t* orig,
@@ -1143,17 +1155,15 @@ bool WriteCodestream(const ParsedCodestream& cs, const uint8_t* original,
         c0_bw.WriteBits(1, (mid[bi >> 3] >> (bi & 7)) & 1);
       }
       c0_bw.AppendBitsRange(original, s1, chunk0_end_abs - s1);
-      if (spline_only_c0_bits < c0_payload_bits) {
+      std::vector<uint8_t> c0_bytes = c0_bw.TakeBytes();
+      if (!FitLfChunk0(&c0_bytes, c0_payload_bits, spline_only_c0_bits)) {
         fprintf(stderr,
                 "jxltran: spline edit: LF-global TOC section 0 is smaller than the "
-                "spliced payload (TOC/body bookkeeping bug; chunk %" PRIuS ")\n",
+                "spliced payload and the excess is not zero padding (chunk %" PRIuS
+                ")\n",
                 p0);
         return false;
       }
-      for (size_t z = c0_payload_bits; z < spline_only_c0_bits; ++z) {
-        c0_bw.WriteBits(1, 0);
-      }
-      std::vector<uint8_t> c0_bytes = c0_bw.TakeBytes();
       if (fu.photon_noise_edit) {
         const size_t noise_rel = fu.photon_noise_patch_abs_bit - a0;
         size_t noise_adj = 0;

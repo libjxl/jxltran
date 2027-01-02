@@ -485,6 +485,26 @@ void UndoRecorder::FinalizeSplineLfGlobalChunk0TailTrim(
     trim[fi] = ComputeLfGlobalChunk0TailPaddingTrimBytes(
         out_cs, out_n, out_parsed, ref_cs, ref_n, ref_parsed, fi);
   }
+  // Inserting splines grows LF-global section 0 by forward_body_delta_bits:
+  // the N bits of the new spline bundle plus zero padding up to whole bytes.
+  // Removing the bundle keeps that padding, so the undo trims
+  // ceil((delta - N) / 8) bytes. (Comparing the forward output with the input
+  // cannot find this: the splines are still in it.) Other LF-global edits on
+  // the same pass (photon noise) insert and remove whole bytes.
+  for (const SplineAddUndoEntry& e : spline_add_undos_) {
+    const size_t fi = e.frame_index;
+    if (fi >= out_parsed.frames.size()) continue;
+    const FramedUnit& fu = out_parsed.frames[fi];
+    if (fu.lf_global_spline_rel_end_bit < fu.lf_global_spline_rel_start_bit) {
+      continue;
+    }
+    const int64_t n = static_cast<int64_t>(fu.lf_global_spline_rel_end_bit -
+                                           fu.lf_global_spline_rel_start_bit);
+    const int64_t pad = e.forward_body_delta_bits - n;
+    trim[fi] = (pad > 0 && pad <= 255 * 8)
+                   ? static_cast<uint8_t>((pad + 7) / 8)
+                   : 0;
+  }
   for (SplineAddUndoEntry& e : spline_add_undos_) {
     auto it = trim.find(e.frame_index);
     if (it != trim.end()) {

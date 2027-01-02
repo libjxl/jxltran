@@ -1130,6 +1130,7 @@ struct SplineAnsTok {
   uint32_t token;
   uint32_t nextra;
   uint32_t extrabits;
+  uint32_t value;  // hybrid-uint input (re-tokenized per cluster config)
 };
 
 static bool PushSplineHybrid(std::vector<SplineAnsTok>* order, size_t ctx,
@@ -1143,7 +1144,8 @@ static bool PushSplineHybrid(std::vector<SplineAnsTok>* order, size_t ctx,
   if (tok >= 256) {
     return false;
   }
-  order->push_back(SplineAnsTok{ctx, tok, static_cast<uint32_t>(en), eb});
+  order->push_back(
+      SplineAnsTok{ctx, tok, static_cast<uint32_t>(en), eb, sym_u});
   return true;
 }
 
@@ -1258,6 +1260,348 @@ struct AnsTailAccumulator {
   }
 };
 
+
+// ── ANS stream writer with real histograms ───────────────────────────────────
+// Mirror of InitCoderState / ReadANSDist for a small token stream: no LZ77,
+// simple context map, one ANS histogram and hybrid-uint config per cluster.
+// Contexts are clustered greedily and each cluster picks its config from a
+// small candidate list, both by estimated size.
+
+// Codes for logcount+1 (0 = zero count, 1..12 = logcount 0..11; 13 = RLE is
+// never written), derived from kLogcountHuff (LSB-first 7-bit peek).
+static void LogcountCode(int lc_plus1, int* nbits, uint32_t* bits) {
+  for (uint32_t idx = 0; idx < 128; ++idx) {
+    if (kLogcountHuff[idx][1] == lc_plus1) {
+      *nbits = kLogcountHuff[idx][0];
+      *bits = idx & ((1u << *nbits) - 1u);
+      return;
+    }
+  }
+  *nbits = 0;
+  *bits = 0;
+}
+
+struct AnsHist {
+  std::vector<int32_t> counts;  // normalized to kANSTabSize
+  int shift = -1;               // -1: simple code
+  std::vector<int> lc;          // written logcounts (-1 = zero count)
+  size_t omit = 0;              // first index with the largest logcount
+};
+
+// Quantize |freq| to counts representable with |shift| (see ReadANSDist): every
+// count but the omitted one (first with the largest logcount) is 2^lc plus
+// PopPrecision(lc, shift) bits; the omitted one takes the remainder.
+static bool NormalizeAnsCounts(const std::vector<uint32_t>& freq, int shift,
+                               bool round_nearest, AnsHist* h) {
+  std::vector<int32_t>* out = &h->counts;
+  uint64_t total = 0;
+  for (uint32_t f : freq) total += f;
+  if (total == 0) return false;
+  const size_t n = freq.size();
+  out->assign(n, 0);
+  std::vector<int> lc(n, -1);
+  for (size_t i = 0; i < n; ++i) {
+    if (freq[i] == 0) continue;
+    const double t = static_cast<double>(freq[i]) * kANSTabSize / total;
+    int32_t c = std::max<int32_t>(1, static_cast<int32_t>(t));
+    int l = FloorLog2Nonzero(c);
+    if (l > 11) l = 11, c = std::min<int32_t>(c, 4095);
+    const int bc = (shift == 0 || l == 0)
+                       ? 0
+                       : PopPrecision(static_cast<uint32_t>(l),
+                                      static_cast<uint32_t>(shift));
+    const int32_t step = int32_t{1} << (l - bc);
+    int32_t down = c & ~(step - 1);
+    int32_t up = down + step;
+    c = down;
+    if (round_nearest && up < kANSTabSize && (t - down) > (up - t)) {
+      c = up;
+      l = FloorLog2Nonzero(c);
+      if (l > 11) c = down, l = FloorLog2Nonzero(c);
+    }
+    (*out)[i] = c;
+    lc[i] = l;
+  }
+  size_t omit = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (lc[i] > lc[omit]) omit = i;
+  }
+  int64_t rest = kANSTabSize;
+  for (size_t i = 0; i < n; ++i) {
+    if (i != omit) rest -= (*out)[i];
+  }
+  if (rest <= 0) return false;
+  // The reader finds the omitted symbol from the written logcounts, so lc[omit]
+  // is written as is, whatever the remainder's own logcount is.
+  (*out)[omit] = static_cast<int32_t>(rest);
+  h->shift = shift;
+  h->lc = std::move(lc);
+  h->omit = omit;
+  return true;
+}
+
+static void WriteAnsHist(BitWriter* bw, const AnsHist& h) {
+  const std::vector<int32_t>& c = h.counts;
+  std::vector<int> nz;
+  for (size_t i = 0; i < c.size(); ++i) {
+    if (c[i] > 0) nz.push_back(static_cast<int>(i));
+  }
+  if (h.shift < 0) {
+    bw->WriteBits(1, 1);  // simple
+    if (nz.size() <= 1) {
+      bw->WriteBits(1, 0);
+      WriteU8(bw, nz.empty() ? 0 : nz[0]);
+    } else {
+      bw->WriteBits(1, 1);
+      WriteU8(bw, nz[0]);
+      WriteU8(bw, nz[1]);
+      bw->WriteBits(kANSLogTabSize, static_cast<uint64_t>(c[nz[0]]));
+    }
+    return;
+  }
+  bw->WriteBits(1, 0);  // not simple
+  bw->WriteBits(1, 0);  // not flat
+  const int v = h.shift + 1;
+  const int len_log = FloorLog2Nonzero(v);
+  const int upper_bound_log = FloorLog2Nonzero(kANSLogTabSize + 1);
+  for (int i = 0; i < len_log; ++i) bw->WriteBits(1, 1);
+  if (len_log < upper_bound_log) bw->WriteBits(1, 0);
+  bw->WriteBits(len_log, static_cast<uint64_t>(v - (1 << len_log)));
+  const int length = std::max(3, nz.back() + 1);
+  WriteU8(bw, length - 3);
+  std::vector<int> lc(h.lc);
+  lc.resize(length, -1);
+  const int omit = static_cast<int>(h.omit);
+  std::vector<int32_t> q(c.begin(), c.end());
+  q.resize(length, 0);
+  for (int i = 0; i < length; ++i) {
+    int nb;
+    uint32_t bits;
+    LogcountCode(lc[i] + 1, &nb, &bits);
+    bw->WriteBits(nb, bits);
+  }
+  for (int i = 0; i < length; ++i) {
+    if (i == omit || lc[i] <= 0 || h.shift == 0) continue;
+    const int bc = PopPrecision(static_cast<uint32_t>(lc[i]),
+                                static_cast<uint32_t>(h.shift));
+    bw->WriteBits(bc, static_cast<uint64_t>((q[i] - (1 << lc[i])) >>
+                                            (lc[i] - bc)));
+  }
+}
+
+// Picks the cheapest histogram for |freq|: estimated header + data bits.
+static double ChooseAnsHist(const std::vector<uint32_t>& freq, AnsHist* best) {
+  std::vector<int> nz;
+  uint64_t total = 0;
+  for (size_t i = 0; i < freq.size(); ++i) {
+    if (freq[i]) nz.push_back(static_cast<int>(i));
+    total += freq[i];
+  }
+  const auto data_bits = [&](const std::vector<int32_t>& c) {
+    double b = 0;
+    for (size_t i = 0; i < freq.size(); ++i) {
+      if (freq[i]) b += freq[i] * (kANSLogTabSize - std::log2(c[i]));
+    }
+    return b;
+  };
+  const auto hist_bits = [](const AnsHist& h) {
+    BitWriter w;
+    WriteAnsHist(&w, h);
+    return static_cast<double>(w.bit_pos());
+  };
+  double best_cost = 1e300;
+  if (nz.size() <= 2 && (nz.empty() || nz.back() < 256)) {
+    AnsHist h;
+    h.counts.assign(nz.empty() ? 1 : nz.back() + 1, 0);
+    if (nz.size() <= 1) {
+      h.counts[nz.empty() ? 0 : nz[0]] = kANSTabSize;
+    } else {
+      int32_t c0 = static_cast<int32_t>(std::llround(
+          static_cast<double>(freq[nz[0]]) * kANSTabSize / total));
+      c0 = std::min<int32_t>(kANSTabSize - 1, std::max<int32_t>(1, c0));
+      h.counts[nz[0]] = c0;
+      h.counts[nz[1]] = kANSTabSize - c0;
+    }
+    best_cost = hist_bits(h) + (nz.size() <= 1 ? 0.0 : data_bits(h.counts));
+    *best = h;
+    if (nz.size() <= 1) return best_cost;
+  }
+  for (int shift = 0; shift <= kANSLogTabSize + 1; ++shift) {
+    for (bool nearest : {true, false}) {
+      AnsHist h;
+      if (!NormalizeAnsCounts(freq, shift, nearest, &h)) continue;
+      const double cost = hist_bits(h) + data_bits(h.counts);
+      if (cost < best_cost) best_cost = cost, *best = h;
+    }
+  }
+  return best_cost;
+}
+
+struct AnsCluster {
+  UintConfig cfg;
+  AnsHist hist;
+  double cost = 0;
+};
+
+static UintConfig MakeUintConfig(uint32_t se, uint32_t msb, uint32_t lsb) {
+  UintConfig c{};
+  c.split_exponent = se;
+  c.msb_in_token = msb;
+  c.lsb_in_token = lsb;
+  c.split = 1u << se;
+  return c;
+}
+
+// Best config + histogram for the tokens whose context is in |in_cluster|.
+static bool BuildAnsCluster(const std::vector<SplineAnsTok>& toks,
+                            const std::vector<bool>& in_cluster,
+                            AnsCluster* out) {
+  static const uint32_t kCfgs[][3] = {{4, 2, 0}, {4, 1, 0}, {4, 0, 0},
+                                      {3, 1, 0}, {2, 1, 0}, {2, 0, 0},
+                                      {1, 0, 0}, {0, 0, 0}};
+  bool found = false;
+  for (const auto& k : kCfgs) {
+    const UintConfig cfg = MakeUintConfig(k[0], k[1], k[2]);
+    std::vector<uint32_t> freq(256, 0);
+    double extra = 0;
+    bool ok = true;
+    for (const SplineAnsTok& t : toks) {
+      if (!in_cluster[t.ctx]) continue;
+      uint32_t tok, eb;
+      int en;
+      if (!HybridUintEncode(t.value, cfg, &tok, &eb, &en)) {
+        ok = false;
+        break;
+      }
+      ++freq[tok];
+      extra += en;
+    }
+    if (!ok) continue;
+    AnsCluster c;
+    c.cfg = cfg;
+    BitWriter w;
+    WriteUintConfigBits(&w, cfg, 8);
+    c.cost = ChooseAnsHist(freq, &c.hist) + extra + w.bit_pos();
+    if (!found || c.cost < out->cost) *out = c, found = true;
+  }
+  return found;
+}
+
+// Reverse ANS lookup per symbol: rev[sym][offset] = residual (see
+// BuildTocPermReverseMaps).
+static bool BuildAnsReverseMaps(const std::vector<int32_t>& counts,
+                                std::vector<std::vector<uint16_t>>* rev) {
+  DistFull d;
+  d.log_alpha = 8;
+  std::vector<int32_t> c(counts);
+  c.resize(256, 0);
+  if (!BuildAliasTable(c, 8, &d.alias)) return false;
+  rev->assign(256, {});
+  for (size_t s = 0; s < 256; ++s) (*rev)[s].assign(c[s], 0xFFFFu);
+  for (uint32_t i = 0; i < kANSTabSize; ++i) {
+    uint32_t sym, off;
+    SymOffFromResidual(i, d, &sym, &off);
+    if (sym >= 256 || off >= (*rev)[sym].size()) return false;
+    (*rev)[sym][off] = static_cast<uint16_t>(i);
+  }
+  for (const auto& row : *rev) {
+    for (uint16_t v : row) {
+      if (v == 0xFFFFu) return false;
+    }
+  }
+  return true;
+}
+
+static bool WriteClusteredAnsStream(BitWriter* bw,
+                                    const std::vector<SplineAnsTok>& toks,
+                                    size_t num_ctx) {
+  // Greedy clustering: start with one cluster per context, merge the pair
+  // that saves the most estimated bits until nothing saves anything.
+  std::vector<std::vector<size_t>> groups;
+  for (size_t c = 0; c < num_ctx; ++c) groups.push_back({c});
+  const auto build = [&](const std::vector<size_t>& g, AnsCluster* out) {
+    std::vector<bool> in(num_ctx, false);
+    for (size_t c : g) in[c] = true;
+    return BuildAnsCluster(toks, in, out);
+  };
+  std::vector<AnsCluster> cl(groups.size());
+  for (size_t i = 0; i < groups.size(); ++i) {
+    if (!build(groups[i], &cl[i])) return false;
+  }
+  const auto map_bits = [](size_t n) {
+    return n <= 1 ? 0.0 : static_cast<double>(CeilLog2(static_cast<int>(n)));
+  };
+  while (groups.size() > 1) {
+    double best_gain = 0;
+    size_t bi = 0, bj = 0;
+    AnsCluster best;
+    for (size_t i = 0; i < groups.size(); ++i) {
+      for (size_t j = i + 1; j < groups.size(); ++j) {
+        std::vector<size_t> g = groups[i];
+        g.insert(g.end(), groups[j].begin(), groups[j].end());
+        AnsCluster m;
+        if (!build(g, &m)) continue;
+        const double gain =
+            cl[i].cost + cl[j].cost - m.cost +
+            num_ctx * (map_bits(groups.size()) - map_bits(groups.size() - 1));
+        if (gain > best_gain) best_gain = gain, bi = i, bj = j, best = m;
+      }
+    }
+    if (best_gain <= 0) break;
+    groups[bi].insert(groups[bi].end(), groups[bj].begin(), groups[bj].end());
+    cl[bi] = best;
+    groups.erase(groups.begin() + bj);
+    cl.erase(cl.begin() + bj);
+  }
+  std::vector<size_t> cmap(num_ctx, 0);
+  for (size_t g = 0; g < groups.size(); ++g) {
+    for (size_t c : groups[g]) cmap[c] = g;
+  }
+
+  bw->WriteBits(1, 0);  // lz77 disabled
+  if (num_ctx > 1) {
+    const int nbits = static_cast<int>(map_bits(groups.size()));
+    bw->WriteBits(1, 1);  // simple context map
+    bw->WriteBits(2, static_cast<uint64_t>(nbits));
+    for (size_t c = 0; c < num_ctx; ++c) bw->WriteBits(nbits, cmap[c]);
+  }
+  bw->WriteBits(1, 0);  // ANS
+  bw->WriteBits(2, 3);  // log_alpha = 8
+  for (const AnsCluster& c : cl) WriteUintConfigBits(bw, c.cfg, 8);
+  std::vector<std::vector<std::vector<uint16_t>>> rev(cl.size());
+  std::vector<bool> degenerate(cl.size());
+  for (size_t g = 0; g < cl.size(); ++g) {
+    WriteAnsHist(bw, cl[g].hist);
+    size_t nz = 0;
+    for (int32_t v : cl[g].hist.counts) nz += v > 0;
+    degenerate[g] = nz <= 1;
+    if (!degenerate[g] && !BuildAnsReverseMaps(cl[g].hist.counts, &rev[g])) {
+      return false;
+    }
+  }
+
+  uint32_t state = kANSFinalState;
+  AnsTailAccumulator tail;
+  for (size_t k = toks.size(); k-- > 0;) {
+    const SplineAnsTok& t = toks[k];
+    const size_t g = cmap[t.ctx];
+    uint32_t tok, eb;
+    int en;
+    if (!HybridUintEncode(t.value, cl[g].cfg, &tok, &eb, &en)) return false;
+    tail.AddBits(eb, static_cast<size_t>(en));
+    if (degenerate[g]) continue;  // the decoder reads no ANS bits
+    if (tok >= cl[g].hist.counts.size() || cl[g].hist.counts[tok] <= 0) {
+      return false;
+    }
+    uint8_t anb = 0;
+    const uint32_t ab = TocPutSymbol(
+        &state, static_cast<uint16_t>(cl[g].hist.counts[tok]), rev[g][tok],
+        &anb);
+    tail.AddBits(ab, anb);
+  }
+  tail.WriteAfterStateWord(bw, state);
+  return true;
+}
 }  // namespace
 
 // ============================================================================
@@ -1548,50 +1892,11 @@ bool EncodeSplinesBundleBits(const LfGlobalSplines& spl, size_t num_pixels,
     }
   }
 
-  DistFull d;
-  d.use_prefix = false;
-  d.log_alpha = 8;
-  d.degenerate_sym = -1;
-  d.config = hcfg;
-  std::vector<int32_t> counts(256, 16);
-  if (!BuildAliasTable(counts, 8, &d.alias)) {
-    fprintf(stderr, "jxltran: EncodeSplinesBundleBits: BuildAliasTable\n");
-    return false;
-  }
-  std::vector<std::vector<uint16_t>> rev_by_sym;
-  if (!BuildTocPermReverseMaps(d, &rev_by_sym)) {
-    fprintf(stderr,
-            "jxltran: EncodeSplinesBundleBits: BuildTocPermReverseMaps\n");
-    return false;
-  }
-
   BitWriter bw;
-  bw.WriteBits(1, 0);    // lz77 disabled
-  bw.WriteBits(1, 1);    // simple context map
-  bw.WriteBits(2, 0);    // nbits = 0 → six ReadBits(0) cluster indices (no bits)
-  bw.WriteBits(1, 0);    // use_prefix = false (ANS)
-  bw.WriteBits(2, 3);    // log_alpha = 8
-  WriteUintConfigBits(&bw, hcfg, 8);
-  WriteFlatANSDist256(&bw);
-
-  constexpr uint32_t kAnsSig = 0x13u;
-  uint32_t state = kAnsSig << 16;
-
-  AnsTailAccumulator tail;
-  for (int k = static_cast<int>(order.size()) - 1; k >= 0; --k) {
-    const SplineAnsTok& t = order[static_cast<size_t>(k)];
-    (void)t.ctx;
-    uint8_t anb = 0;
-    if (t.token >= 256) {
-      return false;
-    }
-    const std::vector<uint16_t>& rev = rev_by_sym[t.token];
-    uint32_t ab = TocPutSymbol(&state, 16, rev, &anb);
-    tail.AddBits(static_cast<uint64_t>(t.extrabits), t.nextra);
-    tail.AddBits(static_cast<uint64_t>(ab), anb);
+  if (!WriteClusteredAnsStream(&bw, order, 6)) {
+    fprintf(stderr, "jxltran: EncodeSplinesBundleBits: ANS encoding failed\n");
+    return false;
   }
-
-  tail.WriteAfterStateWord(&bw, state);
   if (pad_entropy_to_byte) {
     bw.ZeroPadToByte();
   }

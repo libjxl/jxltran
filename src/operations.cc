@@ -1166,6 +1166,24 @@ static bool EnsureSplineEditLfChunk0Budget(FramedUnit* fu) {
   if (!LfGlobalSection0BitLength(*fu, &budget)) {
     return true;
   }
+  // |payload| is the spline splice before the photon noise / LF quantizer
+  // splices, so compare it with the section size before those (as
+  // WriteCodestream does): e.g. a photon noise removal on the same pass has
+  // already taken its 10 bytes off the TOC size.
+  const int64_t lf_extra_bytes =
+      (fu->photon_noise_edit
+           ? static_cast<int64_t>(fu->photon_noise_delta_bytes)
+           : 0) +
+      (fu->lf_global_dc_quant_edit
+           ? static_cast<int64_t>(fu->lf_global_dc_quant_delta_bytes)
+           : 0) +
+      (fu->lf_global_quantizer_edit
+           ? static_cast<int64_t>(fu->lf_global_quantizer_delta_bytes)
+           : 0);
+  const int64_t spline_budget =
+      static_cast<int64_t>(budget) - lf_extra_bytes * 8;
+  if (spline_budget < 0) return false;
+  budget = static_cast<size_t>(spline_budget);
   if (budget >= payload) {
     return true;
   }
@@ -3219,10 +3237,10 @@ bool ApplyLfGlobalPhysicalChunk0TailTrim(ParsedCodestream* cs, size_t fi,
   fu.body_bit_length =
       static_cast<size_t>(static_cast<int64_t>(fu.body_bit_length) - bits);
   if (spline_clear_tail) {
+    // No EnsureSplineEditLfChunk0Budget here: the trimmed bytes are the
+    // padding a spline insert appended after the old section tail, which the
+    // budget counts as payload. The writer drops them only if they are zero.
     fu.spline_edit_delta_bits -= bits;
-    if (!EnsureSplineEditLfChunk0Budget(&fu)) {
-      return false;
-    }
   } else {
     fu.lf_global_quantizer_delta_bytes -= static_cast<int32_t>(trim_bytes);
     if (fu.lf_global_quantizer_delta_bytes < 0) {
